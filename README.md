@@ -40,6 +40,11 @@ swap_buttons = false
 # Mouse movement area (pixels), centered at initial cursor position
 area_width = 600
 area_height = 300
+# Local-time window for simulation; end is exclusive
+allowed_start_time = 08:00
+allowed_end_time = 20:00
+# Total simulation time per window, in hours
+max_hours = 8
 ```
 
 The Bluetooth name is read when `raspicontrol` starts. After changing it,
@@ -47,6 +52,12 @@ restart the service:
 
 ```
 sudo systemctl restart raspicontrol
+```
+
+Simulation settings are read on start. After changing them, restart both:
+
+```
+sudo systemctl restart raspicontrol-sim raspicontrol-gpio
 ```
 
 ### Step 3: Start the server
@@ -105,10 +116,50 @@ Arguments: `[button_bitmask] [dx] [dy] [dz]`
 
 Movement is constrained to a configurable rectangle (`area_width` × `area_height` in `config.ini`), centered at the screen center. Near edges, the cursor slows down and steers back toward the center.
 
+Simulation can run only between `allowed_start_time` (inclusive) and `allowed_end_time`
+(exclusive), using the Raspberry Pi's local clock. A window may cross midnight
+(for example, `20:00` to `08:00`); the times must differ. `max_hours` is a
+positive number, and limits the total running time across all starts in that
+window. The budget resets at the next `allowed_start_time`. Simulation stops at
+either limit and does not automatically resume when allowed again; the HID
+server continues running. The enabled service still attempts to start at boot.
+A correct system clock is required.
+
+The budget is stored in `/var/lib/raspicontrol/simulation-limit.json` and
+survives service and system restarts. Only one simulation can run at a time.
+The budget is checkpointed every five minutes and on a clean stop. After an
+unexpected termination, up to five minutes of reserved time may count
+against the budget. Manual simulation runs must have permission to access this
+shared state (for example, run them with `sudo`). Invalid settings or an
+unreadable state file prevent simulation from running.
+
 Statistics are logged every minute:
 ```
 [3m00s] moves=42 clicks=18 scrolls=12 pos=(985,527)
 ```
+
+### Starting and stopping the simulation
+
+If installed as a service, start or stop it with:
+
+```
+sudo systemctl start raspicontrol-sim
+sudo systemctl stop raspicontrol-sim
+```
+
+Alternatively, press the GPIO button to toggle the service. Stopping or
+restarting it does not reset the daily time budget, and starting it outside
+the allowed window or after the budget is exhausted will not keep it running.
+The HID server remains running.
+
+To run the simulator directly instead, first stop the simulation service if
+it is installed, then run:
+
+```
+sudo python3 mouse/mouse_simulate.py
+```
+
+Press **Ctrl+C** to stop it. The same time limits apply.
 
 ## GPIO button + LED
 
@@ -116,7 +167,9 @@ Connect a momentary button between **GPIO 17** (pin 11) and **GND** (pin 9).
 
 - **Press button** → toggle mouse simulation on/off
 - **LED quick blink** → simulation is running
-- **LED off** → simulation is stopped
+- **LED double flash** → simulation is blocked by a limit or a state-file error
+- **LED off** → simulation is stopped and may be started
+- **LED solid while holding** → hold for 5 seconds to shut down the Pi
 
 The HID server runs independently and is not affected by the button.
 

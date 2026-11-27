@@ -11,6 +11,7 @@ The HID server (raspicontrol) stays running independently.
 
 LED states:
   - Quick blink  = simulation active
+  - Double flash = simulation blocked by a time limit
   - Off          = simulation stopped
   - Solid ON     = shutdown in progress (hold 5s)
 """
@@ -21,12 +22,15 @@ import time
 import signal
 import sys
 
+from simulation_limits import SimulationLimits
+
 BUTTON_PIN = 17
 DEBOUNCE_MS = 300
 POLL_INTERVAL = 0.05  # 50ms button poll
 LONG_PRESS_SEC = 5.0  # hold for shutdown
 LED_PATH = "/sys/class/leds/ACT"
 LED_BLINK_INTERVAL = 0.2  # seconds per blink cycle (quick blink)
+LIMIT_CHECK_INTERVAL = 300.0
 
 SIM_SERVICE = "raspicontrol-sim"
 
@@ -69,6 +73,12 @@ def toggle_sim():
         subprocess.run(["systemctl", "start", SIM_SERVICE])
 
 
+def limit_led_on(now):
+    """Two short flashes every two seconds."""
+    phase = now % 2.0
+    return phase < 0.1 or 0.2 <= phase < 0.3
+
+
 def cleanup(_sig=None, _frame=None):
     led_restore()
     GPIO.cleanup()
@@ -82,11 +92,16 @@ def main():
     GPIO.setmode(GPIO.BCM)
     GPIO.setup(BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
 
+    limits = SimulationLimits.from_config()
     led_init()
 
     last_press_time = 0
     blink_state = False
     blink_timer = 0
+    last_limit_check = float("-inf")
+    last_window = None
+    was_running = False
+    blocked_reason = None
 
     try:
         while True:
@@ -111,17 +126,31 @@ def main():
                     last_press_time = time.monotonic()
                     # Short press — toggle simulation
                     toggle_sim()
+                    last_limit_check = float("-inf")
 
             # --- LED handling ---
+            now = time.monotonic()
             if is_sim_running():
-                # Slow blink — simulation active
-                now = time.monotonic()
+                was_running = True
                 if now - blink_timer > LED_BLINK_INTERVAL / 2:
                     blink_timer = now
                     blink_state = not blink_state
                     led_set(blink_state)
             else:
-                led_set(False)
+                window = limits.window()
+                if (was_running or window != last_window or
+                        now - last_limit_check >= LIMIT_CHECK_INTERVAL):
+                    last_limit_check = now
+                    last_window = window
+                    try:
+                        reason = limits.blocked_reason()
+                    except (OSError, ValueError) as e:
+                        reason = "cannot read simulation limits: %s" % e
+                    if reason != blocked_reason and reason:
+                        print("Simulation blocked: %s" % reason, flush=True)
+                    blocked_reason = reason
+                was_running = False
+                led_set(limit_led_on(now) if blocked_reason else False)
 
             time.sleep(POLL_INTERVAL)
     finally:

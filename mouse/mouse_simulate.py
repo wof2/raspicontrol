@@ -23,6 +23,9 @@ import os
 from datetime import datetime
 import json
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from simulation_limits import LimitReached, SimulationLimits
+
 # Screen hard bounds
 SCREEN_W = 1920
 SCREEN_H = 1080
@@ -46,8 +49,12 @@ LEFT_BUTTON = 2 if SWAP_BUTTONS else 1
 STATS_FILE = "/var/tmp/raspicontrol-sim-stats.json"
 
 
+class SimulationStopped(Exception):
+    pass
+
+
 class MouseSim:
-    def __init__(self):
+    def __init__(self, limits):
         # Initial position = screen center
         self.x = SCREEN_W // 2
         self.y = SCREEN_H // 2
@@ -65,6 +72,7 @@ class MouseSim:
         self.bus = None
         self.iface = None
         self.running = True
+        self.limits = limits
 
         # Stats — load accumulated daily stats from file
         self.stats_session_start = time.monotonic()
@@ -72,9 +80,24 @@ class MouseSim:
         self.stats_today = str(datetime.now().date())
         self._load_daily_stats()
 
+    def check_running(self):
+        if not self.running:
+            raise SimulationStopped()
+        self.limits.check()
+
+    def wait(self, seconds):
+        deadline = time.monotonic() + seconds
+        while True:
+            self.check_running()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 0.1, self.limits.seconds_until_check()))
+
     def connect_dbus(self):
         """Connect to HID server D-Bus, retrying until successful."""
         while self.running:
+            self.check_running()
             try:
                 self.bus = dbus.SystemBus()
                 service = self.bus.get_object(
@@ -85,10 +108,12 @@ class MouseSim:
                 return
             except dbus.exceptions.DBusException as e:
                 print("D-Bus not ready: %s — retrying in %ds" % (e, DBUS_RETRY_INTERVAL))
-                time.sleep(DBUS_RETRY_INTERVAL)
+                self.wait(DBUS_RETRY_INTERVAL)
 
-    def send_mouse(self, buttons, dx, dy, dz):
+    def send_mouse(self, buttons, dx, dy, dz, release=False):
         """Send a single mouse HID report."""
+        if not release:
+            self.check_running()
         state = [
             buttons & 0xFF,
             dx & 0xFF,
@@ -97,7 +122,10 @@ class MouseSim:
         ]
         try:
             self.iface.send_mouse(0, bytes(state))
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as e:
+            if release:
+                print("D-Bus button release failed: %s" % e)
+                return
             print("D-Bus send failed, reconnecting...")
             self.connect_dbus()
 
@@ -166,7 +194,7 @@ class MouseSim:
                 delay = STEP_DELAY + random.uniform(-0.005, 0.005)
                 if edge > 0.85:
                     delay *= 1.5  # slower near edge
-                time.sleep(delay)
+                self.wait(delay)
 
         self.x = tx
         self.y = ty
@@ -175,15 +203,17 @@ class MouseSim:
     def click(self):
         """Perform a left click."""
         self.send_mouse(LEFT_BUTTON, 0, 0, 0)   # left button down
-        time.sleep(random.uniform(0.05, 0.12))
-        self.send_mouse(0, 0, 0, 0)   # release
+        try:
+            self.wait(random.uniform(0.05, 0.12))
+        finally:
+            self.send_mouse(0, 0, 0, 0, release=True)
         self.stats_clicks += 1
 
     def scroll(self, ticks, direction=-1):
         """Scroll with natural per-tick delays. direction: -1=down, 1=up."""
         for _ in range(ticks):
             self.send_mouse(0, 0, 0, direction & 0xFF)
-            time.sleep(random.uniform(0.1, 0.4))
+            self.wait(random.uniform(0.1, 0.4))
         self.stats_scrolls += 1
 
     def _load_daily_stats(self):
@@ -282,11 +312,11 @@ class MouseSim:
         """Wait a human-like duration between actions."""
         r = random.random()
         if r < 0.60:
-            time.sleep(random.uniform(0.5, 3.0))
+            self.wait(random.uniform(0.5, 3.0))
         elif r < 0.90:
-            time.sleep(random.uniform(3.0, 10.0))
+            self.wait(random.uniform(3.0, 10.0))
         else:
-            time.sleep(random.uniform(15.0, 60.0))
+            self.wait(random.uniform(15.0, 60.0))
 
     def read_action(self):
         """Single action while 'reading' a page: move, click, or scroll down."""
@@ -299,7 +329,7 @@ class MouseSim:
         elif r < 0.55:
             tx, ty = self.random_target()
             self.move_to(tx, ty)
-            time.sleep(random.uniform(0.1, 0.3))
+            self.wait(random.uniform(0.1, 0.3))
             self.click()
 
         else:
@@ -316,7 +346,7 @@ class MouseSim:
             self.scroll(burst, direction=1)
             remaining -= burst
             if remaining > 0:
-                time.sleep(random.uniform(0.1, 0.3))
+                self.wait(random.uniform(0.1, 0.3))
 
     def read_page(self):
         """Simulate reading one page: many actions scrolling down, then scroll to top."""
@@ -330,7 +360,7 @@ class MouseSim:
             self.random_pause()
 
         # Pause before scrolling back to top
-        time.sleep(random.uniform(1.0, 3.0))
+        self.wait(random.uniform(1.0, 3.0))
         self.scroll_to_top()
 
     def run(self):
@@ -346,25 +376,46 @@ class MouseSim:
                 self.read_page()
                 self.log_stats()
                 # Pause between "pages"
-                time.sleep(random.uniform(2.0, 5.0))
+                self.wait(random.uniform(2.0, 5.0))
+            except (LimitReached, SimulationStopped):
+                raise
             except Exception as e:
                 print("Action error: %s — reconnecting" % e)
                 self.connect_dbus()
 
 
 def main():
-    sim = MouseSim()
+    limits = SimulationLimits.from_config()
+    sim = None
+    stop_requested = False
 
     def shutdown(_sig=None, _frame=None):
+        nonlocal stop_requested
         print("\nSimulation stopping...")
-        sim.running = False
-        sim._save_daily_stats()
-        sys.exit(0)
+        stop_requested = True
+        if sim is not None:
+            sim.running = False
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
 
-    sim.run()
+    try:
+        limits.start()
+        sim = MouseSim(limits)
+        if stop_requested:
+            sim.running = False
+        sim.check_running()
+        sim.run()
+    except LimitReached as e:
+        print("Simulation stopped: %s" % e)
+    except SimulationStopped:
+        pass
+    finally:
+        try:
+            if sim is not None:
+                sim._save_daily_stats()
+        finally:
+            limits.close()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,22 @@ can diverge because only relative input is sent. Legacy movements slow
 near edges and steer back toward center.
 """
 
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+if __name__ == "__main__":
+    # Import the simulator inside the lifecycle wrapper so startup failures are logged.
+    from simulation_lifecycle import run_logged
+
+    def run_simulation():
+        from mouse.mouse_simulate import main
+        return main()
+
+    run_logged(run_simulation)
+    sys.exit(0)
+
 import configparser
 import dbus
 import dbus.mainloop.glib
@@ -19,13 +35,11 @@ import time
 import random
 import math
 import signal
-import sys
-import os
 from datetime import datetime
 import json
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from simulation_limits import LimitReached, SimulationLimits
+from simulation_lifecycle import STATE_DIR
 from profiling.behavior_profile import SCREEN_HEIGHT, SCREEN_WIDTH, load_profile, logical_area
 from mouse.personalized import (DEFAULT_PAUSE_MEAN, DEFAULT_PAUSE_STDDEV,
                                 PersonalizedSimulation, validate_pause_parameters)
@@ -52,7 +66,7 @@ LEFT_BUTTON = 2 if SWAP_BUTTONS else 1
 ALGORITHM = config.get("simulation", "algorithm", fallback="legacy").strip().lower()
 PROFILE_PATH = config.get("simulation", "profile_path", fallback="").strip()
 
-STATS_FILE = "/var/tmp/raspicontrol-sim-stats.json"
+STATS_FILE = os.path.join(STATE_DIR, "raspicontrol-sim-stats.json")
 
 
 class SimulationStopped(Exception):
@@ -229,8 +243,8 @@ class MouseSim:
     def _load_daily_stats(self):
         """Load accumulated stats for today from file, or start fresh."""
         try:
-            with open(STATS_FILE, "r") as f:
-                data = json.load(f)
+            with open(STATS_FILE, "r", encoding="utf-8") as file:
+                data = json.load(file)
             if data.get("date") == self.stats_today:
                 self.stats_moves = data.get("moves", 0)
                 self.stats_clicks = data.get("clicks", 0)
@@ -239,8 +253,10 @@ class MouseSim:
                 print("Resumed daily stats: moves=%d clicks=%d scrolls=%d uptime=%ds" % (
                     self.stats_moves, self.stats_clicks, self.stats_scrolls, self.stats_uptime))
                 return
-        except (OSError, json.JSONDecodeError, KeyError):
+        except FileNotFoundError:
             pass
+        except (OSError, json.JSONDecodeError, KeyError) as error:
+            print("Cannot read simulation stats: %s" % error, file=sys.stderr, flush=True)
         self.stats_moves = 0
         self.stats_clicks = 0
         self.stats_scrolls = 0
@@ -257,10 +273,11 @@ class MouseSim:
             "uptime": self.stats_uptime + session_secs,
         }
         try:
-            with open(STATS_FILE, "w") as f:
+            with open(STATS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f)
-        except OSError:
-            pass
+        except OSError as error:
+            print("Cannot write simulation stats %s: %s" % (STATS_FILE, error),
+                  file=sys.stderr, flush=True)
 
     def _total_uptime(self):
         """Total uptime today: previous sessions + current session."""
@@ -415,6 +432,7 @@ def main():
     limits = SimulationLimits.from_config()
     sim = None
     stop_requested = False
+    stop_reason = None
 
     def shutdown(_sig=None, _frame=None):
         nonlocal stop_requested
@@ -450,6 +468,7 @@ def main():
                 personalized.step()
     except LimitReached as e:
         print("Simulation stopped: %s" % e)
+        stop_reason = str(e)
     except SimulationStopped:
         pass
     finally:
@@ -458,7 +477,4 @@ def main():
                 sim._save_daily_stats()
         finally:
             limits.close()
-
-
-if __name__ == "__main__":
-    main()
+    return stop_reason

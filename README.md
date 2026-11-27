@@ -187,6 +187,21 @@ Statistics are logged every minute:
 ```
 [3m00s] moves=42 clicks=18 scrolls=12 pos=(985,527)
 ```
+Daily accumulated statistics are saved to
+`/var/lib/raspicontrol/raspicontrol-sim-stats.json`. Existing statistics at the
+old `/var/tmp` location are not imported.
+
+Simulation process starts, stops and failures are appended to
+`/var/lib/raspicontrol/simulation.log`, including for direct runs. Each line is
+a JSON record with a local timestamp (including UTC offset), event (`start`,
+`stop`, or `failure`), process ID, and an optional reason. A `start` records an
+attempt, even if initialization or a simulation limit prevents it from running.
+Failures include uncaught initialization, runtime and cleanup errors; recovered
+errors are not termination events. Log write errors are reported to stderr.
+An uncatchable termination (such as `SIGKILL` or power loss) cannot append a
+stop or failure record, so a start without a matching final event may remain.
+The log is retained across restarts and requires access to the shared state
+directory, just like the simulation budget.
 
 ### Starting and stopping the simulation
 

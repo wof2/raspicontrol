@@ -217,12 +217,17 @@ Press **Ctrl+C** to stop it. The same time limits apply.
 Connect a momentary button between **GPIO 17** (pin 11) and **GND** (pin 9).
 
 - **Press button** → toggle mouse simulation on/off
-- **LED quick blink** → simulation is running
-- **LED double flash** → simulation is blocked by a limit or a state-file error
-- **LED off** → simulation is stopped and may be started
-- **LED solid while holding** → hold for 5 seconds to shut down the Pi
+- **Green LED quick blink** → simulation is running
+- **Green and red LEDs flash three times** → simulation is blocked by a limit or a state-file error
+- **Green LED off** → simulation is stopped and may be started
+- **Green LED solid while holding** → hold for 5 seconds to shut down the Pi
 
 The HID server runs independently and is not affected by the button.
+On a Raspberry Pi 4, the red power LED is controlled only while the simulation
+is blocked; its previous trigger is restored when the block clears or the
+GPIO service stops. While controlled, it cannot show its normal power or
+undervoltage indication. If the red LED is unavailable, the green LED still
+flashes and the GPIO service logs the error.
 
 ## Re-pairing
 

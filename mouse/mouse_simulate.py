@@ -25,10 +25,12 @@ import json
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from simulation_limits import LimitReached, SimulationLimits
+from profiling.behavior_profile import SCREEN_HEIGHT, SCREEN_WIDTH, load_profile, logical_area
+from mouse.personalized import PersonalizedSimulation
 
 # Screen hard bounds
-SCREEN_W = 1920
-SCREEN_H = 1080
+SCREEN_W = SCREEN_WIDTH
+SCREEN_H = SCREEN_HEIGHT
 
 # Movement step delay
 STEP_DELAY = 0.015  # 15ms between incremental moves
@@ -45,6 +47,8 @@ AREA_W = config.getint("simulation", "area_width", fallback=600)
 AREA_H = config.getint("simulation", "area_height", fallback=300)
 SWAP_BUTTONS = config.getboolean("mouse", "swap_buttons", fallback=False)
 LEFT_BUTTON = 2 if SWAP_BUTTONS else 1
+ALGORITHM = config.get("simulation", "algorithm", fallback="legacy").strip().lower()
+PROFILE_PATH = config.get("simulation", "profile_path", fallback="").strip()
 
 STATS_FILE = "/var/tmp/raspicontrol-sim-stats.json"
 
@@ -128,6 +132,8 @@ class MouseSim:
                 return
             print("D-Bus send failed, reconnecting...")
             self.connect_dbus()
+            return False
+        return True
 
     def _edge_ratio(self):
         """How close to the rectangle edge (0=center, 1=at edge)."""
@@ -153,6 +159,7 @@ class MouseSim:
 
         dx_total = tx - self.x
         dy_total = ty - self.y
+        start_x, start_y = self.x, self.y
         dist = math.hypot(dx_total, dy_total)
         if dist < 1:
             return
@@ -168,16 +175,16 @@ class MouseSim:
             t = (i + 1) / steps
             ease = t * t * (3 - 2 * t)  # smoothstep
 
-            target_x = self.x + dx_total * ease
-            target_y = self.y + dy_total * ease
+            target_x = start_x + dx_total * ease
+            target_y = start_y + dy_total * ease
 
             if i == 0:
-                prev_x, prev_y = float(self.x), float(self.y)
+                prev_x, prev_y = float(start_x), float(start_y)
             else:
                 t_prev = i / steps
                 ease_prev = t_prev * t_prev * (3 - 2 * t_prev)
-                prev_x = self.x + dx_total * ease_prev
-                prev_y = self.y + dy_total * ease_prev
+                prev_x = start_x + dx_total * ease_prev
+                prev_y = start_y + dy_total * ease_prev
 
             step_dx = target_x - prev_x
             step_dy = target_y - prev_y
@@ -188,16 +195,17 @@ class MouseSim:
 
             sdx = max(-127, min(127, sdx))
             sdy = max(-127, min(127, sdy))
+            next_x, next_y = self._clamp(self.x + sdx, self.y + sdy)
+            sdx, sdy = next_x - self.x, next_y - self.y
 
             if sdx != 0 or sdy != 0:
-                self.send_mouse(0, sdx, sdy, 0)
+                if self.send_mouse(0, sdx, sdy, 0) is not False:
+                    self.x, self.y = next_x, next_y
                 delay = STEP_DELAY + random.uniform(-0.005, 0.005)
                 if edge > 0.85:
                     delay *= 1.5  # slower near edge
                 self.wait(delay)
 
-        self.x = tx
-        self.y = ty
         self.stats_moves += 1
 
     def click(self):
@@ -385,6 +393,19 @@ class MouseSim:
 
 
 def main():
+    if ALGORITHM not in ("legacy", "personalized"):
+        raise ValueError("simulation algorithm must be 'legacy' or 'personalized'")
+    profile = None
+    if ALGORITHM == "personalized":
+        area_width, area_height = logical_area(AREA_W, AREA_H)
+        if not PROFILE_PATH:
+            raise ValueError("simulation profile_path is required for personalized mode")
+        path = os.path.expanduser(PROFILE_PATH)
+        if not os.path.isabs(path):
+            path = os.path.join(os.path.dirname(CONFIG_PATH), path)
+        profile = load_profile(path)
+        if profile["area"] != {"width": area_width, "height": area_height}:
+            raise ValueError("profile area does not match the configured simulation area; refit the profile")
     limits = SimulationLimits.from_config()
     sim = None
     stop_requested = False
@@ -405,7 +426,14 @@ def main():
         if stop_requested:
             sim.running = False
         sim.check_running()
-        sim.run()
+        if profile is None:
+            sim.run()
+        else:
+            sim.connect_dbus()
+            print("Personalized simulation started (Pi-side area %dx%d)" % (AREA_W, AREA_H))
+            personalized = PersonalizedSimulation(sim, profile, LEFT_BUTTON)
+            while sim.running:
+                personalized.step()
     except LimitReached as e:
         print("Simulation stopped: %s" % e)
     except SimulationStopped:

@@ -1,0 +1,2 @@
+# Used only to build the Windows executables on a Windows build machine.
+pyinstaller>=6,<7

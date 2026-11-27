@@ -39,6 +39,9 @@ swap_buttons = false
 [simulation]
 # Set to true to start the simulation automatically at boot
 auto_start = false
+# Select legacy (default) or personalized, with a path to a derived profile
+algorithm = legacy
+profile_path =
 # Mouse movement area (pixels), centered at initial cursor position
 area_width = 600
 area_height = 300
@@ -120,13 +123,27 @@ Arguments: `[button_bitmask] [dx] [dy] [dz]`
 
 ## Mouse simulation
 
-`mouse/mouse_simulate.py` generates human-like mouse activity to keep the host machine active. It simulates reading a web page:
+`mouse/mouse_simulate.py` generates mouse activity to keep the host machine active.
+The default `legacy` algorithm simulates reading a web page:
 
 1. **Reading phase** — scrolls down, moves cursor, clicks (15–40 actions with natural pauses)
 2. **Return to top** — fast scroll up (simulating going back to the top of the page)
 3. **Repeat**
 
-Movement is constrained to a configurable rectangle (`area_width` × `area_height` in `config.ini`), centered at the screen center. Near edges, the cursor slows down and steers back toward the center.
+Movement is modeled within a configurable Pi-side rectangle (`area_width` ×
+`area_height` in `config.ini`), centered on an assumed screen center. Near
+its edges, the legacy algorithm slows down and steers back toward the center.
+The Pi sends relative input and cannot see the host cursor, so this is not a
+guarantee of actual on-screen position or click location: pointer settings,
+rounding and manual movement can cause drift. Clicks can activate real controls.
+Both algorithms clamp emitted steps to the Pi-side boundary and track the
+relative deltas sent rather than assuming a requested target was reached.
+
+An optional `personalized` algorithm uses a locally derived profile instead.
+See [profiling/README.md](profiling/README.md) for recording on a separate
+Windows computer, profile generation, offline comparison and configuration.
+The profile and recordings may be sensitive behavioral data. Similarity to
+recordings from a different machine cannot guarantee a match on the host.
 
 Simulation can run only between `allowed_start_time` (inclusive) and `allowed_end_time`
 (exclusive), using the Raspberry Pi's local clock. A window may cross midnight

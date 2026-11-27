@@ -136,10 +136,11 @@ its edges, the legacy algorithm slows down and steers back toward the center.
 The Pi sends relative input and cannot see the host cursor, so this is not a
 guarantee of actual on-screen position or click location: pointer settings,
 rounding and manual movement can cause drift. Clicks can activate real controls.
-Both algorithms clamp emitted steps to the Pi-side boundary and track the
+Both algorithms keep emitted steps within the Pi-side boundary and track the
 relative deltas sent rather than assuming a requested target was reached.
 
-An optional `personalized` algorithm uses a locally derived profile instead.
+An optional `personalized` algorithm uses a locally derived profile with
+recorded movement templates or statistical movement parameters instead.
 See [profiling/README.md](profiling/README.md) for recording on a separate
 Windows computer, profile generation, offline comparison and configuration.
 The profile and recordings may be sensitive behavioral data. Similarity to

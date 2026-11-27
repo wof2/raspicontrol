@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import ctypes
 import io
 import json
@@ -72,6 +73,9 @@ class FakeSimulation:
     def log_stats(self):
         pass
 
+    def check_running(self):
+        pass
+
 
 class BehaviorProfileTest(unittest.TestCase):
     def setUp(self):
@@ -89,6 +93,9 @@ class BehaviorProfileTest(unittest.TestCase):
         self.assertNotIn("events", self.profile)
         self.assertEqual(len(self.profile["movement"]["distance"]), 11)
         self.assertEqual(self.profile["movement"]["distance"], sorted(self.profile["movement"]["distance"]))
+        self.assertEqual(self.profile["version"], 2)
+        self.assertEqual(self.profile["sample_counts"]["templates"], 60)
+        self.assertEqual(self.profile["templates"][0]["points"][0], [0, 0])
 
     def test_invalid_and_insufficient_recordings_fail(self):
         with self.assertRaisesRegex(ValueError, "insufficient"):
@@ -178,6 +185,186 @@ class BehaviorProfileTest(unittest.TestCase):
         self.assertEqual(profile["sample_counts"]["excluded_oversized_movements"], 1)
         self.assertEqual(profile["area"], {"width": 600, "height": 300})
         self.assertEqual(profile["movement"], self.profile["movement"])
+        self.assertEqual(profile["templates"], self.profile["templates"])
+
+    def test_existing_statistical_profile_remains_supported(self):
+        profile = behavior.build_profile([fixture_events()], movement_model="statistical")
+        self.assertEqual(profile["version"], 1)
+        self.assertNotIn("templates", profile)
+        self.assertIs(behavior.validate_profile(profile), profile)
+        generator = PersonalizedSimulation(FakeSimulation(), profile, 1, random.Random(3))
+        with mock.patch.object(generator, "_move_statistically") as original:
+            generator._move()
+        original.assert_called_once()
+
+    def test_fit_can_still_generate_statistical_profile(self):
+        output = os.path.join(self.temp.name, "old-profile.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = profile_tool.main(["fit", "--movement-model", "statistical",
+                                        "--output", output, self.train])
+        self.assertEqual(result, 0)
+        self.assertEqual(behavior.load_profile(output)["version"], 1)
+
+    def test_template_validation_rejects_bad_shapes_and_counts(self):
+        for change in ("missing", "origin", "bounds", "nan", "duration", "count"):
+            profile = copy.deepcopy(self.profile)
+            if change == "missing":
+                del profile["templates"]
+            elif change == "origin":
+                profile["templates"][0]["points"][0] = [1, 0]
+            elif change == "bounds":
+                profile["templates"][0]["points"][-1] = [601, 0]
+            elif change == "nan":
+                profile["templates"][0]["points"][-1] = [float("nan"), 0]
+            elif change == "duration":
+                profile["templates"][0]["duration"] = 0
+            else:
+                profile["sample_counts"]["templates"] += 1
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "template"):
+                behavior.validate_profile(profile)
+
+    def test_template_library_has_a_deterministic_size_cap(self):
+        events = [{"type": "mouse", "t": i * 0.3, "dx": i % 7 + 1, "dy": 1,
+                   "buttons": 0, "wheel": 0} for i in range(1010)]
+        profile = behavior.build_profile([events])
+        self.assertEqual(profile["sample_counts"]["template_eligible"], 1010)
+        self.assertEqual(len(profile["templates"]), behavior.MAX_TEMPLATES)
+        self.assertEqual(profile["templates"], behavior.build_profile([events])["templates"])
+
+    def test_long_trajectory_is_counted_but_not_stored_as_a_template(self):
+        events = fixture_events()
+        events.extend({"type": "mouse", "t": 49 + i * 0.12, "dx": 1, "dy": 0,
+                       "buttons": 0, "wheel": 0} for i in range(90))
+        profile = behavior.build_profile([events])
+        self.assertEqual(profile["sample_counts"]["movements"], 61)
+        self.assertEqual(profile["sample_counts"]["template_too_long"], 1)
+        self.assertEqual(profile["sample_counts"]["templates"], 60)
+
+    def test_template_preserves_curve_and_replays_its_timing(self):
+        points = [
+            {"t": 0.0, "dx": 5, "dy": 0},
+            {"t": 0.01, "dx": 4, "dy": 3},
+            {"t": 0.02, "dx": 3, "dy": -2},
+            {"t": 0.03, "dx": -1, "dy": 2},
+            {"t": 0.04, "dx": 4, "dy": 0},
+        ]
+        template = behavior._movement_template(points)
+        self.assertTrue(any(point[1] > 1 for point in template["points"][1:-1]))
+        sim = FakeSimulation()
+        sim.rect_right = sim.rect_bottom = 100
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(1))
+        candidate = generator._template_candidate(template, False)
+        generator._replay_template(candidate)
+        self.assertAlmostEqual(sim.elapsed, template["duration"])
+        self.assertEqual((sim.x, sim.y), (20, 8))
+        recorded = []
+        x = y = 5
+        for _, dx, dy, _, _ in sim.reports:
+            x += dx
+            y += dy
+            recorded.append((x, y))
+        self.assertTrue(any(y > 6 for _, y in recorded[:-1]))
+        self.assertEqual(recorded[-1], (candidate[-1][1], candidate[-1][2]))
+
+    def test_template_variation_is_smooth_bounded_and_not_identical(self):
+        sim = FakeSimulation()
+        sim.x = sim.y = 250
+        sim.rect_right = sim.rect_bottom = 500
+        template = {"duration": 0.3,
+                    "points": [[0, 0], [40, 20], [100, 15], [150, 35], [200, 0]]}
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(4))
+        candidates = [generator._template_candidate(template, True) for _ in range(20)]
+        self.assertTrue(all(candidate is not None for candidate in candidates))
+        self.assertGreater(len({tuple(candidate) for candidate in candidates}), 1)
+        for candidate in candidates:
+            self.assertGreaterEqual(candidate[-1][0], 0.27)
+            self.assertLessEqual(candidate[-1][0], 0.33)
+            self.assertTrue(all(0 <= x <= 500 and 0 <= y <= 500 for _, x, y in candidate))
+            self.assertTrue(all(a[0] < b[0] for a, b in zip(candidate, candidate[1:])))
+
+    def test_varied_replay_keeps_a_multiturn_recorded_curve(self):
+        sim = FakeSimulation()
+        sim.x = sim.y = 250
+        sim.rect_right = sim.rect_bottom = 500
+        template = {"duration": 0.3,
+                    "points": [[0, 0], [20, 12], [50, -8], [80, 12], [100, 0]]}
+        profile = dict(self.profile, templates=[template])
+        generator = PersonalizedSimulation(sim, profile, 1, random.Random(12))
+        generator._move()
+        positions = []
+        x = y = 250
+        for _, dx, dy, _, _ in sim.reports:
+            x += dx
+            y += dy
+            positions.append((x, y))
+        self.assertGreater(max(y for _, y in positions), 255)
+        self.assertLess(min(y for _, y in positions), 245)
+        self.assertEqual(sim.stats_moves, 1)
+
+    def test_full_path_must_fit_even_when_endpoint_would_fit(self):
+        sim = FakeSimulation()
+        sim.x = 7
+        template = {"duration": 0.1, "points": [[0, 0], [5, 0], [0, 3], [-3, 0]]}
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(1))
+        self.assertIsNone(generator._template_candidate(template, False))
+        self.assertEqual((sim.x, sim.y), (7, 5))
+
+    def test_templates_avoid_recent_choices_when_alternatives_fit(self):
+        sim = FakeSimulation()
+        profile = dict(self.profile, templates=[
+            {"duration": 0.01, "points": [[0, 0], [dx, dy]]}
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        ])
+        generator = PersonalizedSimulation(sim, profile, 1, random.Random(5))
+        for _ in range(4):
+            sim.x = sim.y = 5
+            generator._move()
+        self.assertEqual(len(set(generator.recent_templates)), 4)
+
+    def test_unfitting_templates_are_reported_without_clipping(self):
+        sim = FakeSimulation()
+        sim.x = 10
+        profile = dict(self.profile, templates=[{"duration": 0.01, "points": [[0, 0], [3, 0]]}])
+        generator = PersonalizedSimulation(sim, profile, 1, random.Random(1))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            generator._move()
+            generator._move()
+        self.assertEqual(output.getvalue().count("No recorded movement"), 1)
+        self.assertEqual(generator.no_fitting_template_count, 2)
+        self.assertEqual((sim.x, sim.y), (10, 5))
+        self.assertEqual(sim.reports, [])
+        self.assertAlmostEqual(sim.elapsed, 0.1)
+
+    def test_template_selection_checks_for_interruption(self):
+        sim = FakeSimulation()
+        sim.check_running = mock.Mock(side_effect=RuntimeError("stopped"))
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(1))
+        with self.assertRaisesRegex(RuntimeError, "stopped"):
+            generator._move()
+        self.assertEqual(sim.reports, [])
+
+    def test_template_replay_splits_large_hid_deltas(self):
+        sim = FakeSimulation()
+        sim.rect_right = 500
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(1))
+        generator._replay_template([(0, 5, 5), (0.3, 305, 5)])
+        self.assertEqual((sim.x, sim.y), (305, 5))
+        self.assertAlmostEqual(sim.elapsed, 0.3)
+        self.assertTrue(all(abs(dx) <= 127 and abs(dy) <= 127
+                            for _, dx, dy, _, _ in sim.reports))
+
+    def test_compare_reports_unfitting_templates_without_corrupting_json(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = profile_tool.main(["compare", "--train", self.train, "--holdout",
+                                        self.holdout, "--duration", "120",
+                                        "--area-width", "40", "--area-height", "40"])
+        self.assertEqual(result, 0)
+        report = json.loads(output.getvalue())
+        self.assertIn("statistical", report)
+        self.assertGreater(report["personalized"]["simulation_diagnostics"]
+                           ["no_fitting_template_moves"], 0)
 
     def test_oversized_filter_can_make_data_insufficient(self):
         with self.assertRaisesRegex(ValueError, "after excluding"):

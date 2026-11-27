@@ -14,9 +14,9 @@ import sys
 import types
 from unittest import mock
 
-from profiling.behavior_profile import (ACTION_TYPES, actions_from_events, build_profile,
-                                       logical_area, quantiles, read_session, unique_paths,
-                                       write_profile)
+from profiling.behavior_profile import (ACTION_TYPES, STATISTICAL_PROFILE_VERSION,
+                                       actions_from_events, build_profile, logical_area,
+                                       quantiles, read_session, unique_paths, write_profile)
 from mouse.personalized import PersonalizedSimulation
 
 
@@ -49,7 +49,7 @@ def _legacy_module():
         return importlib.import_module("mouse.mouse_simulate")
 
 
-def simulate(profile, algorithm, duration, seed, area_width, area_height):
+def simulate(profile, algorithm, duration, seed, area_width, area_height, diagnostics=None):
     """Capture virtual raw reports without D-Bus or real sleeping."""
     module = _legacy_module()
     sim = module.MouseSim.__new__(module.MouseSim)
@@ -88,6 +88,7 @@ def simulate(profile, algorithm, duration, seed, area_width, area_height):
     sim.wait = wait
     sim.send_mouse = send
     sim.log_stats = lambda: None
+    sim.check_running = lambda: None
     state = random.getstate()
     random.seed(seed)
     try:
@@ -99,19 +100,23 @@ def simulate(profile, algorithm, duration, seed, area_width, area_height):
                     sim.read_page()
                 sim.wait(random.uniform(2.0, 5.0))
             else:
-                personalized.step()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    personalized.step()
             iterations += 1
             if iterations > 200000:
                 raise ValueError("simulation could not advance its virtual clock")
     finally:
         random.setstate(state)
+    if diagnostics is not None:
+        diagnostics["no_fitting_template_moves"] = personalized.no_fitting_template_count
     return [event for event in events if event["t"] <= duration]
 
 
 def _summary(sessions):
     features = {"distance": [], "span_x": [], "span_y": [], "duration": [], "speed": [], "angle_cos": [],
                 "angle_sin": [], "curve": [], "path_ratio": [], "peak_time": [],
-                "overshoot": [], "pause": [], "click_duration": [], "scroll_ticks": []}
+                "overshoot": [], "direction_changes": [], "speed_variation": [],
+                "pause": [], "click_duration": [], "scroll_ticks": []}
     counts = {kind: 0 for kind in ACTION_TYPES}
     transitions = {kind: {target: 0 for target in ACTION_TYPES} for kind in ACTION_TYPES}
     for events in sessions:
@@ -125,7 +130,8 @@ def _summary(sessions):
                 features["pause"].append(max(0.0, action["start"] - previous["end"]))
             if kind == "move":
                 for key in ("distance", "span_x", "span_y", "duration", "curve",
-                            "path_ratio", "peak_time", "overshoot"):
+                            "path_ratio", "peak_time", "overshoot", "direction_changes",
+                            "speed_variation"):
                     features[key].append(action[key])
                 features["speed"].append(action["distance"] / action["duration"])
                 features["angle_cos"].append(math.cos(action["angle"]))
@@ -206,6 +212,8 @@ def main(argv=None):
     fit.add_argument("--output", required=True, help="new profile JSON path")
     fit.add_argument("--area-width", type=int, default=600)
     fit.add_argument("--area-height", type=int, default=300)
+    fit.add_argument("--movement-model", choices=("templates", "statistical"), default="templates",
+                     help="derived movement templates (default) or the original statistical model")
     fit.add_argument("sessions", nargs="+", help="training JSONL recordings")
     compare = commands.add_parser("compare", help="compare against separate held-out sessions")
     compare.add_argument("--train", nargs="+", required=True)
@@ -223,7 +231,7 @@ def main(argv=None):
             if len({_digest(path) for path in paths}) != len(paths):
                 raise ValueError("duplicate recording contents")
             profile = build_profile((read_session(path) for path in paths),
-                                    args.area_width, args.area_height)
+                                    args.area_width, args.area_height, args.movement_model)
             write_profile(profile, args.output)
             print("Profile written to %s (%s)" % (args.output, profile["sample_counts"]))
         else:
@@ -254,10 +262,17 @@ def main(argv=None):
                 ]
             else:
                 results["real_session_variability"] = "At least two hold-out sessions are needed."
-            for algorithm in ("legacy", "personalized"):
-                results[algorithm] = _comparison(real, _summary(
-                    [simulate(profile, algorithm, args.duration, args.seed,
-                              args.area_width, args.area_height)]))
+            statistical_profile = dict(profile, version=STATISTICAL_PROFILE_VERSION)
+            statistical_profile.pop("templates")
+            for label, algorithm, selected_profile in (
+                    ("legacy", "legacy", profile),
+                    ("statistical", "personalized", statistical_profile),
+                    ("personalized", "personalized", profile)):
+                diagnostics = {}
+                events = simulate(selected_profile, algorithm, args.duration, args.seed,
+                                  args.area_width, args.area_height, diagnostics)
+                results[label] = _comparison(real, _summary([events]))
+                results[label]["simulation_diagnostics"] = diagnostics
             print(json.dumps(results, indent=2, allow_nan=False))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print("Profile operation failed: %s" % exc, file=sys.stderr)

@@ -1,9 +1,11 @@
 # Mouse behavior profiling
 
-The optional personalized simulator uses aggregate statistics derived from your
-own mouse activity. The default simulator remains `legacy`; no recording is
-necessary to keep using it. The recorder, analysis and comparison tools live in
-this directory. The simulator still runs on the Pi.
+The optional personalized simulator uses a profile derived from your own mouse
+activity. Newly fitted profiles include resampled movement templates and
+aggregate statistics; older statistical-only profiles remain supported. The
+default simulator remains `legacy`; no recording is necessary to keep using it.
+The recorder, analysis and comparison tools live in this directory. The
+simulator still runs on the Pi.
 
 ## Privacy and limitations
 
@@ -13,6 +15,9 @@ this directory. The simulator still runs on the Pi.
   and monotonic timestamps. It does not record keyboard input, screenshots,
   window titles, or application contents. It does not upload data.
 - Movement history and derived profiles can identify behavior or reveal habits.
+  A template profile contains derived individual movement curves and their
+  durations, so it reveals more about your movements than a statistical-only
+  profile. It does not contain original session timestamps or absolute positions.
   Store them privately, collect only consenting users' input, and delete them
   when no longer needed. File permissions follow the chosen directory's
   Windows access controls. The `profiling/data/` directory is git-ignored; do
@@ -77,21 +82,37 @@ The fitter ignores movement segments whose full horizontal or vertical span in
 raw counts exceeds the logical area. It reports how many it excluded; the
 original recordings are not modified. Counts are only an approximation of the
 Pi's logical coordinates, not a reliable measurement of Windows screen pixels.
-Movements that fit the rectangle may still be clipped near its edges, and each
-emitted step is clamped to the Pi-side boundary.
+For a template profile, the simulator checks the complete varied path before
+replay and chooses another if it would cross the logical boundary; it does not
+clip the path. If none fits, the move is skipped and a warning is logged. More
+varied training movements or a larger area can help. Statistical-only profiles
+may still be clipped near edges.
 
 The fit command requires at least 10 remaining segmented movements and 20
-actions and fails explicitly on insufficient or malformed data. Those minimums make a
-profile possible, not necessarily representative. The profile contains
-aggregate quantiles and counts rather than raw event trajectories, but remains
-sensitive. The comparison rejects duplicate session files, reports action and
-transition rates and movement/timing quantiles for both algorithms, and reports
-variation between held-out sessions when multiple are supplied. A normalized
-quantile distance is descriptive, not a pass/fail detector. Hold-out comparisons
-include oversized movements, so the report can show the difference caused by
-the chosen area. The synthetic
-simulation duration and random seed can be adjusted with `--duration` and
-`--seed`; use area dimensions matching the Pi configuration.
+actions and fails explicitly on insufficient or malformed data. Those minimums
+make a profile possible, not necessarily representative. The default template
+profile retains up to 1,000 movements selected from eligible training segments.
+It resamples each relative curve at uniform intervals, with up to 128 points,
+and does not retain original timestamps. Movements longer than 10 seconds are
+excluded from the template library; the fit output reports eligible, retained,
+and excluded counts.
+
+The simulator makes small smooth changes to the chosen template's curve,
+direction, scale and timing, and avoids recently used templates when another
+fits. These fixed variation ranges are heuristics, not calibrated proof of a
+match. Use `fit --movement-model statistical` for a statistical-only profile;
+existing version 1 profiles continue to use that model. Refit existing profiles
+without that option to use templates.
+
+The comparison rejects duplicate session files and reports the `legacy`,
+`statistical`, and template-based `personalized` simulators separately, including
+action and transition rates, movement/timing quantiles and the number of moves
+skipped because no template fit. It reports variation between held-out sessions
+when multiple are supplied. A normalized quantile distance is descriptive, not
+a pass/fail detector. Hold-out comparisons include oversized movements, so the
+report can show the difference caused by the chosen area. `--duration` and
+`--seed` adjust the virtual simulation duration and random seed; use area
+dimensions matching the Pi configuration.
 
 Alternatively, on a machine with Python, run the same commands as
 `python -m profiling.profile_tool fit ...` and

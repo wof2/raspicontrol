@@ -2,8 +2,9 @@
 
 import math
 import random
+from collections import deque
 
-from profiling.behavior_profile import ACTION_TYPES
+from profiling.behavior_profile import ACTION_TYPES, PROFILE_VERSION
 
 
 def sample_quantiles(values, rng=random):
@@ -20,6 +21,9 @@ class PersonalizedSimulation:
         self.left_button = left_button
         self.rng = rng
         self.previous = None
+        self.recent_templates = deque(maxlen=8)
+        self.no_fitting_template_reported = False
+        self.no_fitting_template_count = 0
 
     def _weighted(self, choices, weights):
         if not sum(weights):
@@ -31,6 +35,86 @@ class PersonalizedSimulation:
             raise RuntimeError("mouse report was not sent after D-Bus failure")
 
     def _move(self):
+        if self.profile["version"] == PROFILE_VERSION:
+            self._move_from_template()
+        else:
+            self._move_statistically()
+
+    def _template_candidate(self, template, varied):
+        sim = self.sim
+        scale = self.rng.uniform(0.97, 1.03) if varied else 1.0
+        rotation = self.rng.uniform(-math.radians(2), math.radians(2)) if varied else 0.0
+        bend = self.rng.uniform(-0.015, 0.015) if varied else 0.0
+        duration_scale = self.rng.uniform(0.9, 1.1) if varied else 1.0
+        time_warp = self.rng.uniform(-0.1, 0.1) if varied else 0.0
+        cosine, sine = math.cos(rotation), math.sin(rotation)
+        points = template["points"]
+        end_x, end_y = points[-1]
+        rotated_x = scale * (end_x * cosine - end_y * sine)
+        rotated_y = scale * (end_x * sine + end_y * cosine)
+        result = []
+        for i, (x, y) in enumerate(points):
+            progress = i / (len(points) - 1)
+            arc = bend * math.sin(math.pi * progress) ** 2
+            px = round(sim.x + scale * (x * cosine - y * sine) - rotated_y * arc)
+            py = round(sim.y + scale * (x * sine + y * cosine) + rotated_x * arc)
+            if not (sim.rect_left <= px <= sim.rect_right and
+                    sim.rect_top <= py <= sim.rect_bottom):
+                return None
+            elapsed = template["duration"] * duration_scale * (
+                progress + time_warp * progress * (1 - progress))
+            result.append((elapsed, px, py))
+        if all((px, py) == (sim.x, sim.y) for _, px, py in result):
+            return None
+        return result
+
+    def _move_from_template(self):
+        sim = self.sim
+        templates = self.profile["templates"]
+        recent = set(self.recent_templates)
+        groups = ([i for i in range(len(templates)) if i not in recent],
+                  [i for i in range(len(templates)) if i in recent])
+        for group in groups:
+            self.rng.shuffle(group)
+            for index in group:
+                sim.check_running()
+                candidate = self._template_candidate(templates[index], True)
+                if candidate is None:
+                    candidate = self._template_candidate(templates[index], False)
+                if candidate is not None:
+                    self._replay_template(candidate)
+                    self.recent_templates.append(index)
+                    self.no_fitting_template_reported = False
+                    sim.stats_moves += 1
+                    return
+        if not self.no_fitting_template_reported:
+            print("No recorded movement template fits the current Pi-side position; "
+                  "record more varied movements or use a larger area.")
+            self.no_fitting_template_reported = True
+        self.no_fitting_template_count += 1
+        sim.wait(0.05)
+
+    def _replay_template(self, candidate):
+        sim = self.sim
+        previous_time = candidate[0][0]
+        for elapsed, target_x, target_y in candidate[1:]:
+            dx, dy = target_x - sim.x, target_y - sim.y
+            pieces = max(1, math.ceil(abs(dx) / 127), math.ceil(abs(dy) / 127))
+            delay = (elapsed - previous_time) / pieces
+            sent_x = sent_y = 0
+            for piece in range(1, pieces + 1):
+                next_x = round(dx * piece / pieces)
+                next_y = round(dy * piece / pieces)
+                sx, sy = next_x - sent_x, next_y - sent_y
+                sim.wait(delay)
+                if sx or sy:
+                    self._send(0, sx, sy, 0)
+                    sim.x += sx
+                    sim.y += sy
+                sent_x, sent_y = next_x, next_y
+            previous_time = elapsed
+
+    def _move_statistically(self):
         sim = self.sim
         movement = self.profile["movement"]
         distance = sample_quantiles(movement["distance"], self.rng)

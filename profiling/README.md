@@ -1,9 +1,10 @@
 # Mouse behavior profiling
 
 The optional personalized simulator uses a profile derived from your own mouse
-activity. Newly fitted profiles include resampled movement templates and
-aggregate statistics; older statistical-only profiles remain supported. The
-default simulator remains `legacy`; no recording is necessary to keep using it.
+activity. Profiles include resampled movement templates and aggregate
+statistics. The default simulator remains `legacy`; no recording is necessary
+to keep using it. Version 1 statistical-only profiles are no longer supported
+and must be refitted as template profiles.
 The recorder, analysis and comparison tools live in this directory. The
 simulator still runs on the Pi.
 
@@ -16,8 +17,7 @@ simulator still runs on the Pi.
   window titles, or application contents. It does not upload data.
 - Movement history and derived profiles can identify behavior or reveal habits.
   A template profile contains derived individual movement curves and their
-  durations, so it reveals more about your movements than a statistical-only
-  profile. It does not contain original session timestamps or absolute positions.
+  durations. It does not contain original session timestamps or absolute positions.
   Store them privately, collect only consenting users' input, and delete them
   when no longer needed. File permissions follow the chosen directory's
   Windows access controls. The `profiling/data/` directory is git-ignored; do
@@ -112,9 +112,8 @@ original recordings are not modified. Counts are only an approximation of the
 Pi's logical coordinates, not a reliable measurement of Windows screen pixels.
 For a template profile, the simulator checks the complete varied path before
 replay and chooses another if it would cross the logical boundary; it does not
-clip the path. If none fits, the move is skipped and a warning is logged. More
-varied training movements or a larger area can help. Statistical-only profiles
-may still be clipped near edges.
+clip the path. If no path fits inside the window, the move is skipped and a
+warning is logged. More varied training movements or a larger area can help.
 
 The fit command requires at least 10 remaining segmented movements and 20
 actions and fails explicitly on insufficient or malformed data. Those minimums
@@ -126,21 +125,34 @@ excluded from the template library; the fit output reports eligible, retained,
 and excluded counts.
 
 The simulator makes small smooth changes to the chosen template's curve,
-direction, scale and timing, and avoids recently used templates when another
-fits. These fixed variation ranges are heuristics, not calibrated proof of a
-match. Use `fit --movement-model statistical` for a statistical-only profile;
-existing version 1 profiles continue to use that model. Refit existing profiles
-without that option to use templates.
+direction, scale and timing. Away from edges it avoids recently used templates
+when another fits in the preferred direction; recentering takes precedence near
+edges. Personalized movement balances direction by
+reflecting horizontal and vertical components. Once the estimated position
+reaches 70% of the rectangle's half-width or half-height from the center, it
+chooses the valid candidate whose endpoint is closest to the logical center. If
+the estimate is already outside, it prioritizes
+recovery instead of clicks or scrolling. Recovery paths must bring the estimate
+closer to both the window and its center, cannot travel farther outside than
+the initial position, and cannot leave the window after re-entering it. If no
+recorded path can do this, a warning is logged and a bounded corrective move is
+sent toward the center. This intentionally changes the recorded direction
+distribution. It reduces logical drift but cannot ensure the actual host cursor
+stays inside the area. These heuristics and the fixed variation ranges are not
+calibrated proof of a match.
 
-The comparison rejects duplicate session files and reports the `legacy`,
-`statistical`, and template-based `personalized` simulators separately, including
+The comparison rejects duplicate session files and reports the `legacy` and
+template-based `personalized` simulators separately, including
 action and transition rates, movement/timing quantiles and the number of moves
-skipped because no template fit. It reports variation between held-out sessions
-when multiple are supplied. A normalized quantile distance is descriptive, not
+skipped because no template fit or corrected for outside-window recovery. It
+reports variation between held-out sessions when multiple are supplied. A
+normalized quantile distance is descriptive, not
 a pass/fail detector. Hold-out comparisons include oversized movements, so the
 report can show the difference caused by the chosen area. `--duration` and
 `--seed` adjust the virtual simulation duration and random seed; use area
 dimensions matching the Pi configuration.
+Pass `--pause-mean-seconds` and `--pause-stddev-seconds` to match the Pi's
+personalized pause settings; they default to 5 and 2 seconds.
 
 Alternatively, on a machine with Python, run the same commands as
 `python -m profiling.profile_tool fit ...` and
@@ -155,6 +167,8 @@ Pi, for example `/var/lib/raspicontrol/profile.json`. In `config.ini` set:
 [simulation]
 algorithm = personalized
 profile_path = /var/lib/raspicontrol/profile.json
+pause_mean_seconds = 5
+pause_stddev_seconds = 2
 ```
 
 Keep the other existing simulation settings. Relative profile paths are
@@ -163,3 +177,14 @@ change. A missing, invalid, incompatible or insufficient profile prevents the
 personalized simulator from starting; it does not silently fall back. If the
 logical area changes, refit the profile using the new dimensions. To
 return to the original behavior set `algorithm = legacy`.
+
+The simulator selects moves, clicks and scrolls from the profile's action
+counts and transitions. It logs the training counts and move/non-move percentages
+at startup; the running proportions depend on transitions and may differ.
+Actual successful action counts are logged during operation. Before every
+personalized action, a rest is sampled from a normal distribution with the
+configured mean and standard deviation in seconds. Negative samples are
+redrawn; consequently the sampled mean can be higher than configured. The mean
+must be in (0, 86400] and the standard deviation in [0, 86400]; set the latter
+to 0 for a fixed pause. These settings replace recorded pause timing for
+personalized execution and do not affect legacy mode.

@@ -14,10 +14,10 @@ import sys
 import types
 from unittest import mock
 
-from profiling.behavior_profile import (ACTION_TYPES, STATISTICAL_PROFILE_VERSION,
-                                       actions_from_events, build_profile, logical_area,
+from profiling.behavior_profile import (ACTION_TYPES, actions_from_events, build_profile, logical_area,
                                        quantiles, read_session, unique_paths, write_profile)
-from mouse.personalized import PersonalizedSimulation
+from mouse.personalized import (DEFAULT_PAUSE_MEAN, DEFAULT_PAUSE_STDDEV,
+                                PersonalizedSimulation, validate_pause_parameters)
 
 
 def _digest(path):
@@ -49,8 +49,11 @@ def _legacy_module():
         return importlib.import_module("mouse.mouse_simulate")
 
 
-def simulate(profile, algorithm, duration, seed, area_width, area_height, diagnostics=None):
+def simulate(profile, algorithm, duration, seed, area_width, area_height, diagnostics=None,
+             pause_mean=DEFAULT_PAUSE_MEAN, pause_stddev=DEFAULT_PAUSE_STDDEV):
     """Capture virtual raw reports without D-Bus or real sleeping."""
+    if algorithm not in ("legacy", "personalized"):
+        raise ValueError("simulation algorithm must be 'legacy' or 'personalized'")
     module = _legacy_module()
     sim = module.MouseSim.__new__(module.MouseSim)
     sim.x = module.SCREEN_W // 2
@@ -92,7 +95,8 @@ def simulate(profile, algorithm, duration, seed, area_width, area_height, diagno
     state = random.getstate()
     random.seed(seed)
     try:
-        personalized = PersonalizedSimulation(sim, profile, module.LEFT_BUTTON, random.Random(seed))
+        personalized = PersonalizedSimulation(sim, profile, module.LEFT_BUTTON, random.Random(seed),
+                                              pause_mean, pause_stddev)
         iterations = 0
         while clock[0] < duration:
             if algorithm == "legacy":
@@ -109,6 +113,7 @@ def simulate(profile, algorithm, duration, seed, area_width, area_height, diagno
         random.setstate(state)
     if diagnostics is not None:
         diagnostics["no_fitting_template_moves"] = personalized.no_fitting_template_count
+        diagnostics["corrective_recovery_moves"] = personalized.recovery_fallback_count
     return [event for event in events if event["t"] <= duration]
 
 
@@ -212,8 +217,6 @@ def main(argv=None):
     fit.add_argument("--output", required=True, help="new profile JSON path")
     fit.add_argument("--area-width", type=int, default=600)
     fit.add_argument("--area-height", type=int, default=300)
-    fit.add_argument("--movement-model", choices=("templates", "statistical"), default="templates",
-                     help="derived movement templates (default) or the original statistical model")
     fit.add_argument("sessions", nargs="+", help="training JSONL recordings")
     compare = commands.add_parser("compare", help="compare against separate held-out sessions")
     compare.add_argument("--train", nargs="+", required=True)
@@ -223,6 +226,8 @@ def main(argv=None):
     compare.add_argument("--seed", type=int, default=1234)
     compare.add_argument("--area-width", type=int, default=600)
     compare.add_argument("--area-height", type=int, default=300)
+    compare.add_argument("--pause-mean-seconds", type=float, default=DEFAULT_PAUSE_MEAN)
+    compare.add_argument("--pause-stddev-seconds", type=float, default=DEFAULT_PAUSE_STDDEV)
     args = parser.parse_args(argv)
     try:
         if args.command == "fit":
@@ -231,7 +236,7 @@ def main(argv=None):
             if len({_digest(path) for path in paths}) != len(paths):
                 raise ValueError("duplicate recording contents")
             profile = build_profile((read_session(path) for path in paths),
-                                    args.area_width, args.area_height, args.movement_model)
+                                    args.area_width, args.area_height)
             write_profile(profile, args.output)
             print("Profile written to %s (%s)" % (args.output, profile["sample_counts"]))
         else:
@@ -239,6 +244,7 @@ def main(argv=None):
                 raise ValueError("duration must be between 1 and 86400 seconds")
             if args.area_width < 40 or args.area_height < 40:
                 raise ValueError("comparison requires area dimensions of at least 40")
+            validate_pause_parameters(args.pause_mean_seconds, args.pause_stddev_seconds)
             _check_split(args.train, args.holdout)
             profile = build_profile((read_session(path) for path in args.train),
                                     args.area_width, args.area_height)
@@ -251,6 +257,8 @@ def main(argv=None):
                 "training_samples": profile["sample_counts"],
                 "holdout_sessions": len(args.holdout), "virtual_seconds": args.duration,
                 "seed": args.seed, "area_width": args.area_width, "area_height": args.area_height,
+                "pause_mean_seconds": args.pause_mean_seconds,
+                "pause_stddev_seconds": args.pause_stddev_seconds,
                 "holdout_oversized_movements": sum(
                     1 for x, y in zip(real[0]["span_x"], real[0]["span_y"])
                     if x > profile["area"]["width"] or y > profile["area"]["height"]),
@@ -262,15 +270,11 @@ def main(argv=None):
                 ]
             else:
                 results["real_session_variability"] = "At least two hold-out sessions are needed."
-            statistical_profile = dict(profile, version=STATISTICAL_PROFILE_VERSION)
-            statistical_profile.pop("templates")
-            for label, algorithm, selected_profile in (
-                    ("legacy", "legacy", profile),
-                    ("statistical", "personalized", statistical_profile),
-                    ("personalized", "personalized", profile)):
+            for label in ("legacy", "personalized"):
                 diagnostics = {}
-                events = simulate(selected_profile, algorithm, args.duration, args.seed,
-                                  args.area_width, args.area_height, diagnostics)
+                events = simulate(profile, label, args.duration, args.seed,
+                                  args.area_width, args.area_height, diagnostics,
+                                  args.pause_mean_seconds, args.pause_stddev_seconds)
                 results[label] = _comparison(real, _summary([events]))
                 results[label]["simulation_diagnostics"] = diagnostics
             print(json.dumps(results, indent=2, allow_nan=False))

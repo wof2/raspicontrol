@@ -1,4 +1,4 @@
-"""Analyze local mouse recordings and produce portable statistical profiles."""
+"""Analyze local mouse recordings and produce portable movement profiles."""
 
 import json
 import math
@@ -8,7 +8,6 @@ from collections import Counter
 
 
 PROFILE_VERSION = 2
-STATISTICAL_PROFILE_VERSION = 1
 ACTION_TYPES = ("move", "click", "scroll")
 MOVE_GAP = 0.15
 SCREEN_WIDTH = 1920
@@ -193,10 +192,8 @@ def _movement_template(points):
     return {"duration": round(duration, 6), "points": result}
 
 
-def build_profile(sessions, area_width=600, area_height=300, movement_model="templates"):
-    """Fit distributions and optionally a bounded library of derived movement shapes."""
-    if movement_model not in ("templates", "statistical"):
-        raise ValueError("movement model must be 'templates' or 'statistical'")
+def build_profile(sessions, area_width=600, area_height=300):
+    """Fit distributions and a bounded library of derived movement shapes."""
     area_width, area_height = logical_area(area_width, area_height)
     movements = []
     clicks = []
@@ -234,7 +231,7 @@ def build_profile(sessions, area_width=600, area_height=300, movement_model="tem
 
     for events in sessions:
         session_count += 1
-        actions = actions_from_events(events, collect_template if movement_model == "templates" else None)
+        actions = actions_from_events(events, collect_template)
         previous = None
         for action in actions:
             kind = action["kind"]
@@ -257,7 +254,7 @@ def build_profile(sessions, area_width=600, area_height=300, movement_model="tem
     if len(movements) < 10 or sum(counts.values()) < 20:
         raise ValueError("insufficient recording data after excluding %d oversized movements: "
                          "need at least 10 movements and 20 actions" % excluded)
-    if movement_model == "templates" and not templates:
+    if not templates:
         raise ValueError("no usable movement templates after excluding oversized or long movements")
 
     distance_q = quantiles([a["distance"] for a in movements])
@@ -273,7 +270,7 @@ def build_profile(sessions, area_width=600, area_height=300, movement_model="tem
         angles[index] += 1
     intervals = [interval for a in movements for interval in a["intervals"]]
     profile = {
-        "version": PROFILE_VERSION if movement_model == "templates" else STATISTICAL_PROFILE_VERSION,
+        "version": PROFILE_VERSION,
         "kind": "raspicontrol-mouse-profile",
         "units": "raw_counts",
         "area": {"width": area_width, "height": area_height},
@@ -297,18 +294,19 @@ def build_profile(sessions, area_width=600, area_height=300, movement_model="tem
         "click_duration": quantiles(clicks) if clicks else [],
         "scroll_ticks": quantiles(scrolls) if scrolls else [],
     }
-    if movement_model == "templates":
-        profile["templates"] = templates
-        profile["sample_counts"]["template_eligible"] = template_eligible
-        profile["sample_counts"]["templates"] = len(templates)
-        profile["sample_counts"]["template_too_long"] = template_too_long
+    profile["templates"] = templates
+    profile["sample_counts"]["template_eligible"] = template_eligible
+    profile["sample_counts"]["templates"] = len(templates)
+    profile["sample_counts"]["template_too_long"] = template_too_long
     validate_profile(profile)
     return profile
 
 
 def validate_profile(profile):
+    if isinstance(profile, dict) and type(profile.get("version")) is int and profile["version"] == 1:
+        raise ValueError("statistical-only profiles are no longer supported; refit a template profile")
     if (not isinstance(profile, dict) or type(profile.get("version")) is not int or
-            profile["version"] not in (STATISTICAL_PROFILE_VERSION, PROFILE_VERSION) or
+            profile["version"] != PROFILE_VERSION or
             profile.get("kind") != "raspicontrol-mouse-profile" or
             profile.get("units") != "raw_counts"):
         raise ValueError("unsupported mouse profile")
@@ -369,31 +367,30 @@ def validate_profile(profile):
     if (not isinstance(angles, list) or len(angles) != 16 or
             any(type(value) is not int or value < 0 for value in angles) or not sum(angles)):
         raise ValueError("invalid movement angles")
-    if profile["version"] == PROFILE_VERSION:
-        templates = profile.get("templates")
-        if (not isinstance(templates, list) or not 1 <= len(templates) <= MAX_TEMPLATES or
-                any(type(samples.get(key)) is not int or samples[key] < 0
-                    for key in ("template_eligible", "templates", "template_too_long")) or
-                samples["templates"] != len(templates) or
-                samples["template_eligible"] + samples["template_too_long"] != samples["movements"] or
-                len(templates) != min(samples["template_eligible"], MAX_TEMPLATES)):
-            raise ValueError("invalid movement template counts")
-        for template in templates:
-            if not isinstance(template, dict):
-                raise ValueError("invalid movement template")
-            duration = template.get("duration")
-            points = template.get("points")
-            if (not _number(duration) or not 0.005 <= duration <= MAX_TEMPLATE_DURATION or
-                    not isinstance(points, list) or not 2 <= len(points) <= MAX_TEMPLATE_POINTS):
-                raise ValueError("invalid movement template")
-            if any(not isinstance(point, list) or len(point) != 2 or
-                   any(not _number(value) for value in point) for point in points):
-                raise ValueError("invalid movement template points")
-            xs = [point[0] for point in points]
-            ys = [point[1] for point in points]
-            if (points[0] != [0, 0] or points[-1] == [0, 0] or
-                    max(xs) - min(xs) > area["width"] or max(ys) - min(ys) > area["height"]):
-                raise ValueError("movement template exceeds profile area or has invalid endpoints")
+    templates = profile.get("templates")
+    if (not isinstance(templates, list) or not 1 <= len(templates) <= MAX_TEMPLATES or
+            any(type(samples.get(key)) is not int or samples[key] < 0
+                for key in ("template_eligible", "templates", "template_too_long")) or
+            samples["templates"] != len(templates) or
+            samples["template_eligible"] + samples["template_too_long"] != samples["movements"] or
+            len(templates) != min(samples["template_eligible"], MAX_TEMPLATES)):
+        raise ValueError("invalid movement template counts")
+    for template in templates:
+        if not isinstance(template, dict):
+            raise ValueError("invalid movement template")
+        duration = template.get("duration")
+        points = template.get("points")
+        if (not _number(duration) or not 0.005 <= duration <= MAX_TEMPLATE_DURATION or
+                not isinstance(points, list) or not 2 <= len(points) <= MAX_TEMPLATE_POINTS):
+            raise ValueError("invalid movement template")
+        if any(not isinstance(point, list) or len(point) != 2 or
+               any(not _number(value) for value in point) for point in points):
+            raise ValueError("invalid movement template points")
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        if (points[0] != [0, 0] or points[-1] == [0, 0] or
+                max(xs) - min(xs) > area["width"] or max(ys) - min(ys) > area["height"]):
+            raise ValueError("movement template exceeds profile area or has invalid endpoints")
     return profile
 
 

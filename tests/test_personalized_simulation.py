@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import statistics
 import sys
 import tempfile
 import threading
@@ -147,7 +148,7 @@ class BehaviorProfileTest(unittest.TestCase):
         for algorithm in ("legacy", "personalized"):
             events = profile_tool.simulate(self.profile, algorithm, 300, 1234, 600, 300)
             reports[algorithm] = profile_tool._comparison(baseline, profile_tool._summary([events]))
-        for feature in ("distance", "pause"):
+        for feature in ("distance",):
             self.assertLess(
                 reports["personalized"]["features"][feature]["normalized_quantile_distance"],
                 reports["legacy"]["features"][feature]["normalized_quantile_distance"])
@@ -187,23 +188,10 @@ class BehaviorProfileTest(unittest.TestCase):
         self.assertEqual(profile["movement"], self.profile["movement"])
         self.assertEqual(profile["templates"], self.profile["templates"])
 
-    def test_existing_statistical_profile_remains_supported(self):
-        profile = behavior.build_profile([fixture_events()], movement_model="statistical")
-        self.assertEqual(profile["version"], 1)
-        self.assertNotIn("templates", profile)
-        self.assertIs(behavior.validate_profile(profile), profile)
-        generator = PersonalizedSimulation(FakeSimulation(), profile, 1, random.Random(3))
-        with mock.patch.object(generator, "_move_statistically") as original:
-            generator._move()
-        original.assert_called_once()
-
-    def test_fit_can_still_generate_statistical_profile(self):
-        output = os.path.join(self.temp.name, "old-profile.json")
-        with contextlib.redirect_stdout(io.StringIO()):
-            result = profile_tool.main(["fit", "--movement-model", "statistical",
-                                        "--output", output, self.train])
-        self.assertEqual(result, 0)
-        self.assertEqual(behavior.load_profile(output)["version"], 1)
+    def test_statistical_profile_requires_refitting(self):
+        profile = dict(self.profile, version=1)
+        with self.assertRaisesRegex(ValueError, "no longer supported; refit"):
+            behavior.validate_profile(profile)
 
     def test_template_validation_rejects_bad_shapes_and_counts(self):
         for change in ("missing", "origin", "bounds", "nan", "duration", "count"):
@@ -309,6 +297,136 @@ class BehaviorProfileTest(unittest.TestCase):
         self.assertIsNone(generator._template_candidate(template, False))
         self.assertEqual((sim.x, sim.y), (7, 5))
 
+    def test_reflection_preserves_entire_template_path_and_timing(self):
+        sim = FakeSimulation()
+        template = {"duration": 0.1, "points": [[0, 0], [-2, 1], [-3, 2]]}
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(1))
+        original = generator._template_candidate(template, False)
+        reflected = generator._template_candidate(template, False, (1, -1))
+        self.assertEqual(reflected, [(t, 2 * sim.x - x, 2 * sim.y - y)
+                                     for t, x, y in original])
+
+    def test_template_selects_fitting_path_toward_center_near_edge(self):
+        sim = FakeSimulation()
+        sim.x = 8
+        profile = dict(self.profile, templates=[
+            {"duration": 0.01, "points": [[0, 0], [-4, 0]]}
+        ])
+        generator = PersonalizedSimulation(sim, profile, 1, random.Random(1))
+        generator._move()
+        self.assertEqual((sim.x, sim.y), (4, 5))
+        self.assertEqual(generator.no_fitting_template_count, 0)
+
+    def test_near_edge_selects_closest_fitting_endpoint(self):
+        for start, direction in (((9, 5), (-4, 0)), ((1, 5), (4, 0)),
+                                 ((5, 9), (0, -4)), ((5, 1), (0, 4))):
+            with self.subTest(start=start):
+                sim = FakeSimulation()
+                sim.x, sim.y = start
+                dx, dy = direction
+                profile = dict(self.profile, templates=[
+                    {"duration": 0.01, "points": [[0, 0], [dx / 4, dy / 4]]},
+                    {"duration": 0.01, "points": [[0, 0], [-dx, -dy]]},
+                ])
+                generator = PersonalizedSimulation(sim, profile, 1, random.Random(4))
+                generator._move()
+                self.assertEqual((sim.x, sim.y), (5, 5))
+                self.assertEqual(generator.recent_templates[-1], 1)
+
+    def test_outside_position_selects_nearest_recovering_template(self):
+        for start, direction in (((-3, 5), 1), ((13, 5), -1)):
+            with self.subTest(start=start):
+                sim = FakeSimulation()
+                sim.x, sim.y = start
+                profile = dict(self.profile, templates=[
+                    {"duration": 0.01, "points": [[0, 0], [2, 0]]},
+                    {"duration": 0.01, "points": [[0, 0], [-7, 0]]},
+                ])
+                generator = PersonalizedSimulation(sim, profile, 1, random.Random(3))
+                generator._move()
+                self.assertEqual((sim.x, sim.y), (start[0] + direction * 7, 5))
+                self.assertEqual(generator.recent_templates[-1], 1)
+                self.assertEqual(generator.recovery_fallback_count, 0)
+
+    def test_outside_corner_selects_reflected_path_toward_window(self):
+        sim = FakeSimulation()
+        sim.x = sim.y = -3
+        profile = dict(self.profile, templates=[
+            {"duration": 0.01, "points": [[0, 0], [-7, -7]]}
+        ])
+        generator = PersonalizedSimulation(sim, profile, 1, random.Random(3))
+        generator._move()
+        self.assertEqual((sim.x, sim.y), (4, 4))
+        self.assertEqual(generator.recovery_fallback_count, 0)
+
+    def test_recovery_paths_must_not_move_farther_outside_or_exit_after_entry(self):
+        sim = FakeSimulation()
+        sim.x = -2
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(1))
+        away = {"duration": 0.1, "points": [[0, 0], [-1, 0], [3, 0]]}
+        reexit = {"duration": 0.1, "points": [[0, 0], [4, 0], [1, 0]]}
+        self.assertIsNone(generator._template_candidate(away, False, allow_recovery=True))
+        self.assertIsNone(generator._template_candidate(reexit, False, allow_recovery=True))
+
+    def test_recovery_rejects_reentry_and_exit_between_template_points(self):
+        sim = FakeSimulation()
+        sim.x, sim.y = -2, -50
+        sim.rect_right = sim.rect_bottom = 100
+        template = {"duration": 0.1, "points": [[0, 0], [0, 150], [102, 0]]}
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(1))
+        self.assertIsNone(generator._template_candidate(template, False, allow_recovery=True))
+
+    def test_outside_forces_safe_recovery_when_no_template_can_help(self):
+        sim = FakeSimulation()
+        sim.x = -300
+        profile = dict(self.profile, templates=[
+            {"duration": 0.01, "points": [[0, 0], [0, 2]]}
+        ])
+        generator = PersonalizedSimulation(sim, profile, 1, random.Random(2),
+                                            pause_mean=1, pause_stddev=0)
+        generator._weighted = mock.Mock(side_effect=AssertionError("must recover before other actions"))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            while generator._outside(sim.x, sim.y):
+                old_x = sim.x
+                generator.step()
+                self.assertGreater(sim.x, old_x)
+                self.assertTrue(all(not buttons and abs(dx) <= 127 and abs(dy) <= 127
+                                    for buttons, dx, dy, _, _ in sim.reports))
+        self.assertEqual((sim.x, sim.y), (5, 5))
+        self.assertEqual(generator.recovery_fallback_count, 3)
+        self.assertEqual(output.getvalue().count("sending a corrective movement"), 1)
+        generator._weighted.assert_not_called()
+
+    def test_balance_points_inward_at_each_edge(self):
+        sim = FakeSimulation()
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(1))
+        sim.x = sim.y = 0
+        self.assertEqual(generator._balanced_directions(), (1, 1))
+        sim.x = sim.y = 10
+        self.assertEqual(generator._balanced_directions(), (-1, -1))
+
+    def test_one_sided_profiles_remain_balanced_in_both_axes(self):
+        events = [dict(event, dx=-abs(event["dx"]),
+                       dy=-abs(event["dy"])) for event in fixture_events(2)]
+        profile = behavior.build_profile([events])
+        sim = FakeSimulation()
+        sim.x = sim.y = 50
+        sim.rect_right = sim.rect_bottom = 100
+        generator = PersonalizedSimulation(sim, profile, 1, random.Random(14))
+        positions = []
+        deltas = []
+        for _ in range(1000):
+            previous = sim.x, sim.y
+            generator._move()
+            positions.append((sim.x, sim.y))
+            deltas.append((sim.x - previous[0], sim.y - previous[1]))
+            self.assertTrue(0 <= sim.x <= 100 and 0 <= sim.y <= 100)
+        for axis in (0, 1):
+            values = [position[axis] for position in positions[100:]]
+            self.assertLess(abs(sum(values) / len(values) - 50), 10)
+            self.assertTrue(any(delta[axis] < 0 for delta in deltas))
+            self.assertTrue(any(delta[axis] > 0 for delta in deltas))
+
     def test_templates_avoid_recent_choices_when_alternatives_fit(self):
         sim = FakeSimulation()
         profile = dict(self.profile, templates=[
@@ -323,8 +441,9 @@ class BehaviorProfileTest(unittest.TestCase):
 
     def test_unfitting_templates_are_reported_without_clipping(self):
         sim = FakeSimulation()
-        sim.x = 10
-        profile = dict(self.profile, templates=[{"duration": 0.01, "points": [[0, 0], [3, 0]]}])
+        profile = dict(self.profile, templates=[
+            {"duration": 0.01, "points": [[0, 0], [6, 0], [-6, 0]]}
+        ])
         generator = PersonalizedSimulation(sim, profile, 1, random.Random(1))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -332,7 +451,7 @@ class BehaviorProfileTest(unittest.TestCase):
             generator._move()
         self.assertEqual(output.getvalue().count("No recorded movement"), 1)
         self.assertEqual(generator.no_fitting_template_count, 2)
-        self.assertEqual((sim.x, sim.y), (10, 5))
+        self.assertEqual((sim.x, sim.y), (5, 5))
         self.assertEqual(sim.reports, [])
         self.assertAlmostEqual(sim.elapsed, 0.1)
 
@@ -354,7 +473,15 @@ class BehaviorProfileTest(unittest.TestCase):
         self.assertTrue(all(abs(dx) <= 127 and abs(dy) <= 127
                             for _, dx, dy, _, _ in sim.reports))
 
-    def test_compare_reports_unfitting_templates_without_corrupting_json(self):
+    def test_template_replay_tracks_only_successful_split_reports(self):
+        sim = FakeSimulation()
+        sim.send_mouse = mock.Mock(side_effect=[True, False])
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(1))
+        with self.assertRaisesRegex(RuntimeError, "not sent"):
+            generator._replay_template([(0, 5, 5), (0.3, 305, 5)])
+        self.assertEqual((sim.x, sim.y), (105, 5))
+
+    def test_compare_reports_template_diagnostics_without_corrupting_json(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             result = profile_tool.main(["compare", "--train", self.train, "--holdout",
@@ -362,9 +489,88 @@ class BehaviorProfileTest(unittest.TestCase):
                                         "--area-width", "40", "--area-height", "40"])
         self.assertEqual(result, 0)
         report = json.loads(output.getvalue())
-        self.assertIn("statistical", report)
-        self.assertGreater(report["personalized"]["simulation_diagnostics"]
-                           ["no_fitting_template_moves"], 0)
+        self.assertNotIn("statistical", report)
+        self.assertGreaterEqual(report["personalized"]["simulation_diagnostics"]
+                                ["no_fitting_template_moves"], 0)
+
+    def test_personalized_pauses_follow_configured_normal_distribution(self):
+        sim = FakeSimulation()
+        sim.wait = mock.Mock()
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(9),
+                                            pause_mean=5, pause_stddev=1)
+        generator._move = mock.Mock()
+        generator._click = mock.Mock()
+        generator._scroll = mock.Mock()
+        for _ in range(10000):
+            generator.step()
+        pauses = [call.args[0] for call in sim.wait.call_args_list]
+        self.assertEqual(len(pauses), 10000)
+        self.assertTrue(all(pause >= 0 for pause in pauses))
+        self.assertAlmostEqual(statistics.mean(pauses), 5, delta=0.04)
+        self.assertAlmostEqual(statistics.pstdev(pauses), 1, delta=0.04)
+        self.assertEqual(sum(method.call_count for method in
+                             (generator._move, generator._click, generator._scroll)), len(pauses))
+
+    def test_negative_pause_samples_are_resampled(self):
+        sim = FakeSimulation()
+        sim.wait = mock.Mock()
+        rng = mock.Mock()
+        rng.choices.return_value = ["move"]
+        rng.normalvariate.side_effect = [-2, 1.5]
+        generator = PersonalizedSimulation(sim, self.profile, 1, rng, pause_mean=5, pause_stddev=2)
+        generator._move = mock.Mock()
+        generator.step()
+        sim.wait.assert_called_once_with(1.5)
+        self.assertEqual(rng.normalvariate.call_count, 2)
+
+    def test_pause_configuration_validation_and_fixed_pause(self):
+        for mean, stddev in ((0, 1), (-1, 1), (float("nan"), 1), (86401, 1),
+                             (1, -1), (1, float("inf")), (1, 86401)):
+            with self.subTest(mean=mean, stddev=stddev), self.assertRaisesRegex(ValueError, "pause"):
+                PersonalizedSimulation(FakeSimulation(), self.profile, 1,
+                                       pause_mean=mean, pause_stddev=stddev)
+        sim = FakeSimulation()
+        sim.wait = mock.Mock()
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(2),
+                                            pause_mean=3, pause_stddev=0)
+        generator._move = mock.Mock()
+        generator._click = mock.Mock()
+        generator._scroll = mock.Mock()
+        generator.step()
+        sim.wait.assert_called_once_with(3)
+
+    def test_interrupted_rest_does_not_send_an_action(self):
+        sim = FakeSimulation()
+        sim.wait = mock.Mock(side_effect=RuntimeError("stopped"))
+        generator = PersonalizedSimulation(sim, self.profile, 1, random.Random(2))
+        generator._move = mock.Mock()
+        generator._click = mock.Mock()
+        generator._scroll = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, "stopped"):
+            generator.step()
+        generator._move.assert_not_called()
+        generator._click.assert_not_called()
+        generator._scroll.assert_not_called()
+
+    def test_comparison_uses_configured_pause_parameters(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = profile_tool.main(["compare", "--train", self.train, "--holdout",
+                                        self.holdout, "--duration", "30",
+                                        "--pause-mean-seconds", "7",
+                                        "--pause-stddev-seconds", "0"])
+        self.assertEqual(result, 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["pause_mean_seconds"], 7)
+        self.assertEqual(report["pause_stddev_seconds"], 0)
+        self.assertEqual(set(report) & {"legacy", "personalized", "statistical"},
+                         {"legacy", "personalized"})
+        self.assertGreaterEqual(
+            report["personalized"]["features"]["pause"]["simulated_q10_q50_q90"][1], 7)
+
+    def test_comparison_rejects_unknown_algorithm(self):
+        with self.assertRaisesRegex(ValueError, "algorithm"):
+            profile_tool.simulate(self.profile, "statistical", 30, 1, 600, 300)
 
     def test_oversized_filter_can_make_data_insufficient(self):
         with self.assertRaisesRegex(ValueError, "after excluding"):
@@ -477,20 +683,35 @@ class BehaviorProfileTest(unittest.TestCase):
         generator.step.side_effect = module.SimulationStopped()
         with mock.patch.object(module, "ALGORITHM", "personalized"), \
              mock.patch.object(module, "PROFILE_PATH", "profile.json"), \
+             mock.patch.object(module.config, "getfloat", side_effect=[7, 0.5]), \
              mock.patch.object(module, "load_profile", return_value=self.profile) as load, \
              mock.patch.object(module.SimulationLimits, "from_config", return_value=limits), \
              mock.patch.object(module, "MouseSim", return_value=sim), \
-             mock.patch.object(module, "PersonalizedSimulation", return_value=generator), \
+             mock.patch.object(module, "PersonalizedSimulation", return_value=generator) as factory, \
              mock.patch.object(module.signal, "signal"), \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()) as output:
             module.main()
         load.assert_called_once_with(os.path.join(os.path.dirname(module.CONFIG_PATH), "profile.json"))
         limits.start.assert_called_once()
         sim.check_running.assert_called_once()
         sim.connect_dbus.assert_called_once()
+        factory.assert_called_once_with(sim, self.profile, module.LEFT_BUTTON,
+                                        pause_mean=7, pause_stddev=0.5)
+        self.assertIn("move=60, click=20, scroll=15", output.getvalue())
+        self.assertIn("move 63.2%, non-move 36.8%", output.getvalue())
         generator.step.assert_called_once()
         sim._save_daily_stats.assert_called_once()
         limits.close.assert_called_once()
+
+    def test_invalid_configured_pause_is_rejected_before_start(self):
+        module = profile_tool._legacy_module()
+        with mock.patch.object(module, "ALGORITHM", "personalized"), \
+             mock.patch.object(module, "PROFILE_PATH", "profile.json"), \
+             mock.patch.object(module.config, "getfloat", side_effect=[float("nan"), 2]), \
+             mock.patch.object(module.SimulationLimits, "from_config") as limits:
+            with self.assertRaisesRegex(ValueError, "pause_mean_seconds"):
+                module.main()
+            limits.assert_not_called()
 
     def test_invalid_algorithm_is_not_silently_accepted(self):
         module = profile_tool._legacy_module()

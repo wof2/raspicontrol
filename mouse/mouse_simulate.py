@@ -6,9 +6,10 @@ Connects to the HID server via D-Bus and generates realistic mouse
 movements, clicks, and scrolling to keep a Windows machine active.
 Designed to run for hours with varied, non-repetitive patterns.
 
-Mouse stays within a configurable rectangle (set in config.ini),
-centered at the initial cursor position. Near edges, movement slows
-and steers back toward center.
+Movement is tracked within a configurable Pi-side rectangle (set in
+config.ini), centered on an assumed screen center. The real host cursor
+can diverge because only relative input is sent. Legacy movements slow
+near edges and steer back toward center.
 """
 
 import configparser
@@ -26,7 +27,8 @@ import json
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from simulation_limits import LimitReached, SimulationLimits
 from profiling.behavior_profile import SCREEN_HEIGHT, SCREEN_WIDTH, load_profile, logical_area
-from mouse.personalized import PersonalizedSimulation
+from mouse.personalized import (DEFAULT_PAUSE_MEAN, DEFAULT_PAUSE_STDDEV,
+                                PersonalizedSimulation, validate_pause_parameters)
 
 # Screen hard bounds
 SCREEN_W = SCREEN_WIDTH
@@ -398,6 +400,10 @@ def main():
     profile = None
     if ALGORITHM == "personalized":
         area_width, area_height = logical_area(AREA_W, AREA_H)
+        pause_mean = config.getfloat("simulation", "pause_mean_seconds", fallback=DEFAULT_PAUSE_MEAN)
+        pause_stddev = config.getfloat("simulation", "pause_stddev_seconds",
+                                       fallback=DEFAULT_PAUSE_STDDEV)
+        validate_pause_parameters(pause_mean, pause_stddev)
         if not PROFILE_PATH:
             raise ValueError("simulation profile_path is required for personalized mode")
         path = os.path.expanduser(PROFILE_PATH)
@@ -431,7 +437,15 @@ def main():
         else:
             sim.connect_dbus()
             print("Personalized simulation started (Pi-side area %dx%d)" % (AREA_W, AREA_H))
-            personalized = PersonalizedSimulation(sim, profile, LEFT_BUTTON)
+            counts = profile["action_counts"]
+            total = sum(counts.values())
+            print("Training actions: move=%d, click=%d, scroll=%d (move %.1f%%, non-move %.1f%%); "
+                  "actual choices follow action transitions" % (
+                      counts["move"], counts["click"], counts["scroll"],
+                      100 * counts["move"] / total,
+                      100 * (counts["click"] + counts["scroll"]) / total))
+            personalized = PersonalizedSimulation(sim, profile, LEFT_BUTTON,
+                                                  pause_mean=pause_mean, pause_stddev=pause_stddev)
             while sim.running:
                 personalized.step()
     except LimitReached as e:

@@ -42,7 +42,10 @@ auto_start = false
 # Select legacy (default) or personalized, with a path to a derived profile
 algorithm = legacy
 profile_path =
-# Mouse movement area (pixels), centered at initial cursor position
+# Personalized rest before each action, in seconds
+pause_mean_seconds = 5
+pause_stddev_seconds = 2
+# Logical movement area (relative counts), centered at the assumed screen center
 area_width = 600
 area_height = 300
 # Local-time window for simulation; end is exclusive
@@ -138,13 +141,30 @@ guarantee of actual on-screen position or click location: pointer settings,
 rounding and manual movement can cause drift. Clicks can activate real controls.
 Both algorithms keep emitted steps within the Pi-side boundary and track the
 relative deltas sent rather than assuming a requested target was reached.
+Personalized movement balances horizontal and vertical directions by reflecting
+paths and chooses the valid path closest to the logical center near edges. If
+the estimated position is outside, it prioritizes recovery toward the window
+and uses a corrective move if no recorded path can help. This reduces logical
+drift but does not confine the host cursor.
 
 An optional `personalized` algorithm uses a locally derived profile with
-recorded movement templates or statistical movement parameters instead.
+recorded movement templates instead.
 See [profiling/README.md](profiling/README.md) for recording on a separate
 Windows computer, profile generation, offline comparison and configuration.
 The profile and recordings may be sensitive behavioral data. Similarity to
 recordings from a different machine cannot guarantee a match on the host.
+
+Personalized actions use the profile's move, click and scroll counts and
+transitions; the move/non-move ratio therefore depends on the recording. The
+simulator logs the training counts at startup and actual action counts during
+operation. The running counts are accumulated for the day, including previous
+simulation sessions. Before each personalized action it rests for a normally
+distributed duration with configured `pause_mean_seconds` and `pause_stddev_seconds`
+(defaults 5 and 2). Negative samples are redrawn, so the resulting mean and
+standard deviation may differ from the configured parameters. The mean must be
+greater than 0 and at most 86400 seconds; the standard deviation must be between
+0 and 86400 seconds. A zero standard deviation gives a fixed pause. These
+settings do not affect legacy mode.
 
 Simulation can run only between `allowed_start_time` (inclusive) and `allowed_end_time`
 (exclusive), using the Raspberry Pi's local clock. A window may cross midnight

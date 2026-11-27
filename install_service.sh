@@ -64,13 +64,36 @@ WantedBy=multi-user.target
 EOF
 
 sudo systemctl daemon-reload
-sudo systemctl enable "${SIM_SERVICE_NAME}.service"
-sudo systemctl start "${SIM_SERVICE_NAME}.service"
+sudo systemctl disable "${SIM_SERVICE_NAME}.service"
 
 echo ""
-echo "=== Simulation service installed and started ==="
+echo "=== Simulation service installed ==="
 echo "Check status:  sudo systemctl status ${SIM_SERVICE_NAME}"
 echo "View logs:     sudo journalctl -u ${SIM_SERVICE_NAME} -f"
+
+# --- Optional simulation startup ---
+AUTOSTART_SERVICE_NAME="raspicontrol-sim-autostart"
+AUTOSTART_SERVICE_FILE="/etc/systemd/system/${AUTOSTART_SERVICE_NAME}.service"
+
+sudo tee "${AUTOSTART_SERVICE_FILE}" > /dev/null <<EOF
+[Unit]
+Description=RaspiControl Simulation Boot Startup
+After=raspicontrol.service
+Requires=raspicontrol.service
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/python3 ${PROJECT_DIR}/simulation_autostart.py
+ExecStart=/usr/bin/systemctl start ${SIM_SERVICE_NAME}.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable "${AUTOSTART_SERVICE_NAME}.service"
+
+echo "Simulation boot startup follows [simulation] auto_start in config.ini."
 
 # --- GPIO control service ---
 GPIO_SERVICE_NAME="raspicontrol-gpio"

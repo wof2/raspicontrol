@@ -37,6 +37,8 @@ name = <your-device-name>
 swap_buttons = false
 
 [simulation]
+# Set to true to start the simulation automatically at boot
+auto_start = false
 # Mouse movement area (pixels), centered at initial cursor position
 area_width = 600
 area_height = 300
@@ -54,11 +56,16 @@ restart the service:
 sudo systemctl restart raspicontrol
 ```
 
-Simulation settings are read on start. After changing them, restart both:
+Simulation movement and limit settings are read on start. After changing them,
+restart the GPIO service and, if running, the simulation:
 
 ```
-sudo systemctl restart raspicontrol-sim raspicontrol-gpio
+sudo systemctl restart raspicontrol-gpio
+sudo systemctl try-restart raspicontrol-sim
 ```
+
+The `auto_start` setting is read at boot; changing it takes effect on the next
+boot and does not start or stop a simulation that is already running.
 
 ### Step 3: Start the server
 
@@ -72,10 +79,15 @@ sudo python3 server/btk_server.py
 sudo ./install_service.sh
 ```
 
-This installs three services:
+This installs these services:
 - `raspicontrol` — Bluetooth HID server (pairing + input)
-- `raspicontrol-sim` — mouse simulation (auto-starts with server)
+- `raspicontrol-sim` — mouse simulation (started manually by default)
+- `raspicontrol-sim-autostart` — checks whether to start the simulation at boot
 - `raspicontrol-gpio` — GPIO button + ACT LED control
+
+After updating an existing installation, rerun `sudo ./install_service.sh` to
+replace the old simulation boot configuration. This does not stop a simulation
+that is already running.
 
 ### Step 4: Pair a host device (one-time)
 
@@ -122,8 +134,8 @@ Simulation can run only between `allowed_start_time` (inclusive) and `allowed_en
 positive number, and limits the total running time across all starts in that
 window. The budget resets at the next `allowed_start_time`. Simulation stops at
 either limit and does not automatically resume when allowed again; the HID
-server continues running. The enabled service still attempts to start at boot.
-A correct system clock is required.
+server continues running. Set `auto_start = true` to attempt to start it at boot;
+the same limits still apply. A correct system clock is required.
 
 The budget is stored in `/var/lib/raspicontrol/simulation-limit.json` and
 survives service and system restarts. Only one simulation can run at a time.
@@ -150,7 +162,8 @@ sudo systemctl stop raspicontrol-sim
 Alternatively, press the GPIO button to toggle the service. Stopping or
 restarting it does not reset the daily time budget, and starting it outside
 the allowed window or after the budget is exhausted will not keep it running.
-The HID server remains running.
+By default, the simulation stays off after boot until manually started. The HID
+server remains running.
 
 To run the simulator directly instead, first stop the simulation service if
 it is installed, then run:
@@ -192,6 +205,7 @@ After installing with `install_service.sh`:
 ```
 sudo systemctl status raspicontrol         # HID server status
 sudo systemctl status raspicontrol-sim     # mouse simulation status
+sudo systemctl status raspicontrol-sim-autostart # boot startup status
 sudo systemctl status raspicontrol-gpio    # GPIO control status
 sudo journalctl -u raspicontrol -f         # server logs
 sudo journalctl -u raspicontrol-sim -f     # simulation logs
@@ -203,7 +217,7 @@ sudo journalctl -u raspicontrol-sim -f     # simulation logs
 sudo ./uninstall.sh
 ```
 
-This removes all three systemd services, restores the ACT LED, removes D-BUS config, Bluetooth noplugin settings, and all pairings. Installed packages are kept — remove manually if needed.
+This removes all four systemd services, restores the ACT LED, removes D-BUS config, Bluetooth noplugin settings, and all pairings. Installed packages are kept — remove manually if needed.
 
 ## Bluetooth service configuration
 

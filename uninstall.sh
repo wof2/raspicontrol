@@ -3,12 +3,18 @@
 # Reverse configuration changes made by setup.sh and install_service.sh
 #
 
+echo "=== Stopping and removing simulation boot startup ==="
+if systemctl is-enabled raspicontrol-sim-autostart.service &>/dev/null; then
+    sudo systemctl disable --now raspicontrol-sim-autostart.service
+fi
+sudo rm -f /etc/systemd/system/raspicontrol-sim-autostart.service
+
 echo "=== Stopping and removing simulation service ==="
 if systemctl is-enabled raspicontrol-sim.service &>/dev/null; then
-    sudo systemctl disable --now raspicontrol-sim.service
-    echo "Simulation service disabled and stopped."
-else
-    echo "Simulation service not installed, skipping."
+    sudo systemctl disable raspicontrol-sim.service
+fi
+if systemctl is-active --quiet raspicontrol-sim.service; then
+    sudo systemctl stop raspicontrol-sim.service
 fi
 sudo rm -f /etc/systemd/system/raspicontrol-sim.service
 

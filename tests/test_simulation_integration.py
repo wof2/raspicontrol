@@ -112,6 +112,14 @@ class LedPatternTest(unittest.TestCase):
             with self.subTest(moment=moment):
                 self.assertEqual(self.control.limit_led_on(moment), expected)
 
+    def test_button_toggles_simulation_independently_of_boot_setting(self):
+        for running, action in ((False, "start"), (True, "stop")):
+            with self.subTest(running=running), \
+                 mock.patch.object(self.control, "is_sim_running", return_value=running), \
+                 mock.patch.object(self.control.subprocess, "run") as run:
+                self.control.toggle_sim()
+                run.assert_called_once_with(["systemctl", action, "raspicontrol-sim"])
+
     def test_status_reads_are_cached_and_refreshed_on_transitions(self):
         control = self.control
         limits = mock.Mock()

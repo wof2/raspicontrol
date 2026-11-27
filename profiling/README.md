@@ -40,19 +40,47 @@ simulator still runs on the Pi.
 
 ## Build standalone Windows executables
 
-Build on a Windows machine with Python and the repository checked out. The
-resulting executables do not require Python on the recording machine. In
-PowerShell at the repository root:
+Build on a Windows machine with the repository checked out. Python and the
+build dependencies are needed only on that machine; the resulting executables
+do not require Python on the recording machine.
+
+### Install Python
+
+1. Download and install the [Python install manager](https://www.python.org/downloads/windows/)
+   from python.org, or install it from the Microsoft Store.
+2. Open a new PowerShell window and install Python 3.14:
+
+   ```powershell
+   pymanager install 3.14
+   ```
+
+3. Check that Python and pip are available:
+
+   ```powershell
+   pymanager exec -V:3.14 --version
+   pymanager exec -V:3.14 -m pip --version
+   ```
+
+If `pymanager` is not recognized, reopen PowerShell and see the
+[Python Windows troubleshooting guide](https://docs.python.org/3.14/using/windows.html#pymanager-troubleshoot).
+If you already have Python 3.14 and the Python launcher installed, you can use
+`py -3.14` instead of `pymanager exec -V:3.14` in the commands below.
+
+### Build the executables
+
+In PowerShell at the repository root:
 
 ```powershell
-py -m pip install -r profiling/requirements-build.txt
-py -m PyInstaller --onefile --name mouse-recorder profiling/windows_mouse_recorder.py
-py -m PyInstaller --onefile --name mouse-profiler --paths . --hidden-import mouse.mouse_simulate profiling/profile_tool.py
+pymanager exec -V:3.14 -m pip install -r profiling/requirements-build.txt
+pymanager exec -V:3.14 -m PyInstaller --onefile --name mouse-recorder profiling/windows_mouse_recorder.py
+pymanager exec -V:3.14 -m PyInstaller --onefile --name mouse-profiler --paths . --hidden-import mouse.mouse_simulate profiling/profile_tool.py
 ```
 
 Copy `dist/mouse-recorder.exe` and `dist/mouse-profiler.exe` to the separate
-Windows recording computer. Build only on a trusted machine; the build tool is
-not required on the Pi. The executables are not checked into the repository.
+Windows recording computer. Build for the same Windows architecture as the
+recording computer, since PyInstaller does not cross-compile. Build only on a
+trusted machine; the build tool is not required on the Pi. The executables are
+not checked into the repository.
 
 ## Record and derive a profile
 

@@ -30,7 +30,7 @@ Edit `config.ini`:
 
 ```ini
 [device]
-name = RaspiControl
+name = <your-device-name>
 
 [mouse]
 # Set to true if Windows has "swap mouse buttons" enabled
@@ -40,6 +40,13 @@ swap_buttons = false
 # Mouse movement area (pixels), centered at initial cursor position
 area_width = 600
 area_height = 300
+```
+
+The Bluetooth name is read when `raspicontrol` starts. After changing it,
+restart the service:
+
+```
+sudo systemctl restart raspicontrol
 ```
 
 ### Step 3: Start the server

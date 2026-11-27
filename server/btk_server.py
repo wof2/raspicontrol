@@ -29,7 +29,9 @@ CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "co
 config = configparser.ConfigParser()
 config.read(CONFIG_PATH)
 
-DEVICE_NAME = config.get("device", "name", fallback="RaspiControl")
+if not config.has_option("device", "name") or not config.get("device", "name").strip():
+    sys.exit("Missing [device] name in config.ini")
+DEVICE_NAME = config.get("device", "name").strip()
 DEVICE_CLASS = "0x002540"
 AGENT_PATH = "/wof2/raspicontrol/agent"
 
@@ -189,13 +191,19 @@ def enable_discoverability():
     """Make adapter discoverable and pairable so new devices can pair anytime."""
     try:
         bus = dbus.SystemBus()
-        adapter = dbus.Interface(
+        adapter_props = dbus.Interface(
             bus.get_object("org.bluez", "/org/bluez/hci0"),
             "org.freedesktop.DBus.Properties")
-        adapter.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(True))
-        adapter.Set("org.bluez.Adapter1", "DiscoverableTimeout", dbus.UInt32(0))
-        adapter.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
-        adapter.Set("org.bluez.Adapter1", "PairableTimeout", dbus.UInt32(0))
+        adapter_props.Set("org.bluez.Adapter1", "Alias",
+                          dbus.String(DEVICE_NAME))
+        adapter_props.Set("org.bluez.Adapter1", "Discoverable",
+                          dbus.Boolean(True))
+        adapter_props.Set("org.bluez.Adapter1", "DiscoverableTimeout",
+                          dbus.UInt32(0))
+        adapter_props.Set("org.bluez.Adapter1", "Pairable",
+                          dbus.Boolean(True))
+        adapter_props.Set("org.bluez.Adapter1", "PairableTimeout",
+                          dbus.UInt32(0))
         print("Discoverable and pairable enabled")
     except dbus.exceptions.DBusException as e:
         print("Warning: could not set discoverable: %s" % e)
@@ -265,9 +273,19 @@ class BTKbDevice():
 
     def init_bt_device(self):
         print("Configuring device name: " + DEVICE_NAME)
-        os.system("hciconfig hci0 up")
-        os.system("hciconfig hci0 name " + DEVICE_NAME)
-        os.system("hciconfig hci0 piscan")
+        subprocess.run(["hciconfig", "hci0", "up"], check=False)
+        subprocess.run(["hciconfig", "hci0", "name", DEVICE_NAME], check=False)
+        subprocess.run(["hciconfig", "hci0", "piscan"], check=False)
+
+        try:
+            bus = dbus.SystemBus()
+            adapter_props = dbus.Interface(
+                bus.get_object("org.bluez", "/org/bluez/hci0"),
+                "org.freedesktop.DBus.Properties")
+            adapter_props.Set("org.bluez.Adapter1", "Alias",
+                              dbus.String(DEVICE_NAME))
+        except dbus.exceptions.DBusException as e:
+            print("Warning: could not set BlueZ adapter alias: %s" % e)
 
     def init_bluez_profile(self):
         print("Configuring Bluez Profile")
@@ -281,7 +299,9 @@ class BTKbDevice():
             fh = open(BTKbDevice.SDP_RECORD_PATH, "r")
         except:
             sys.exit("Could not open the sdp record. Exiting...")
-        return fh.read()
+        record = fh.read()
+        fh.close()
+        return record
 
     def setup_socket(self):
         self.scontrol = socket.socket(

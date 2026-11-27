@@ -13,6 +13,7 @@ sudo tee "${SERVICE_FILE}" > /dev/null <<EOF
 Description=RaspiControl Bluetooth HID Server
 After=bluetooth.service
 Requires=bluetooth.service
+BindsTo=bluetooth.service
 
 [Service]
 Type=simple
